@@ -791,6 +791,7 @@ dependencies = [
  "gloo-timers",
  "hf-xet",
  "hyper",
+ "libc",
  "pathdiff",
  "percent-encoding",
  "reqwest",

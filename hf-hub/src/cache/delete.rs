@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use super::storage;
+use super::{shared_blobs, storage};
 use crate::error::{HFError, HFResult};
 
 /// Everything needed to delete one cached revision, computed by [`plan`] before any blob
@@ -21,11 +21,20 @@ pub(crate) struct DeletePlan {
     pub(crate) snap_canon: Option<PathBuf>,
     pub(crate) blobs_dir_canon: Option<PathBuf>,
     /// Blob file names (etags) under `blobs/` referenced by the revision being deleted,
-    /// whether or not another revision also references them at planning time. Locks must be
-    /// acquired for every one of these, sorted, before [`apply`] runs: [`apply`] only ever
-    /// removes blobs from this set, and decides which ones are unreferenced once the locks
-    /// are held, since other revisions can be deleted or downloaded in the meantime.
+    /// whether or not another revision also references them at planning time, plus the
+    /// etags of this repo's `blobs/<etag>` links into the shared-blob store that the
+    /// revision reaches or, when it is the repo's only revision, that `blobs/` holds. Sorted
+    /// and deduplicated. Locks must be acquired for every one of these, in order, before
+    /// [`apply`] runs: [`apply`] only ever removes blobs and links from this set, and decides
+    /// which ones are unreferenced once the locks are held, since other revisions can be
+    /// deleted or downloaded in the meantime.
     pub(crate) doomed_etags: Vec<String>,
+    pub(crate) cache_dir: PathBuf,
+    /// Canonical shared-blob store directory, when the cache has one.
+    pub(crate) store: Option<PathBuf>,
+    /// Store entries the snapshot reaches, mapped to this repo's `blobs/<etag>` links to
+    /// them. A pointer into the store canonicalizes to the store entry, outside `blobs/`.
+    pub(crate) shared: HashMap<PathBuf, Vec<PathBuf>>,
 }
 
 /// Result of [`apply`]: bytes freed, and whether the repo folder was removed because no
@@ -163,7 +172,9 @@ fn remove_matching_refs(refs_dir: &Path, commit: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Sum of file sizes under `dir`. Neither symlinks nor unreadable entries are followed.
+/// Sum of file sizes under `dir`. Neither symlinks nor unreadable entries are followed, so a
+/// shared-store payload behind a symlink is never counted here; `shared_blobs::sweep`
+/// reports it instead.
 fn dir_size(dir: &Path) -> u64 {
     let mut total = 0;
     let mut stack = vec![dir.to_path_buf()];
@@ -187,7 +198,7 @@ fn dir_size(dir: &Path) -> u64 {
 /// Removes a file, symlink, or directory tree, returning whether it was removed. Matching
 /// `huggingface_hub`'s `_try_delete_path`, a missing path or a permission error is logged
 /// and skipped; any other I/O error is returned.
-fn try_delete(path: &Path, kind: &'static str) -> std::io::Result<bool> {
+pub(crate) fn try_delete(path: &Path, kind: &'static str) -> std::io::Result<bool> {
     let result = match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
         Ok(_) => std::fs::remove_file(path),
@@ -251,6 +262,90 @@ fn remove_repo_if_empty(repo: &Path) -> bool {
         && remove_empty_dir(repo)
 }
 
+/// Store entries reached from the pointers under `snap`, mapped to the repo-level
+/// `blobs/<etag>` links the pointers go through.
+fn collect_shared_links(store: &Path, blobs_dir: &Path, snap: &Path) -> HashMap<PathBuf, Vec<PathBuf>> {
+    let mut out: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    let mut stack = vec![snap.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if is_dir_no_follow(&entry) {
+                stack.push(entry.path());
+                continue;
+            }
+            if let Some((link, target)) = shared_blobs::repo_link_for_pointer(store, blobs_dir, &entry.path()) {
+                let links = out.entry(target).or_default();
+                if !links.contains(&link) {
+                    links.push(link);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn etag_is_locked(doomed_etags: &[String], link: &Path) -> bool {
+    link.file_name().is_some_and(|etag| {
+        doomed_etags
+            .binary_search_by(|e| e.as_str().cmp(&etag.to_string_lossy()))
+            .is_ok()
+    })
+}
+
+/// Whether `snap` is the only entry under `snapshots_dir`.
+fn is_only_snapshot(snapshots_dir: &Path, snap: &Path) -> bool {
+    std::fs::read_dir(snapshots_dir).is_ok_and(|entries| entries.flatten().all(|entry| entry.path() == snap))
+}
+
+/// Etags of the entries of a repo's `blobs/` directory that are symlinks into the store.
+fn store_link_etags(store: &Path, blobs_dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(blobs_dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| shared_blobs::store_target(store, &entry.path()).is_ok_and(|target| target.is_some()))
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// Once no snapshot is left, unlinks this repo's locked `blobs/<etag>` links into the
+/// store and sweeps the payloads they pointed at, returning the bytes the sweeps freed. The
+/// links hold no data of their own, so they would otherwise keep the repo folder from being
+/// removed. Regular files under `blobs/` (blobs, `.incomplete` downloads) are never touched.
+fn sweep_leftover_store_links(
+    cache_dir: &Path,
+    store: &Path,
+    snapshots_dir: &Path,
+    blobs_dir: &Path,
+    doomed_etags: &[String],
+) -> std::io::Result<u64> {
+    let snapshots_empty = std::fs::read_dir(snapshots_dir).is_ok_and(|mut it| it.next().is_none());
+    if !snapshots_empty {
+        return Ok(0);
+    }
+    let Ok(entries) = std::fs::read_dir(blobs_dir) else {
+        return Ok(0);
+    };
+    let mut freed = 0;
+    for entry in entries.flatten() {
+        let link = entry.path();
+        if !etag_is_locked(doomed_etags, &link) {
+            continue;
+        }
+        let Ok(Some(target)) = shared_blobs::store_target(store, &link) else {
+            continue;
+        };
+        if try_delete(&link, "blob")? {
+            freed += shared_blobs::sweep(cache_dir, store, &target);
+        }
+    }
+    Ok(freed)
+}
+
 /// Paths under `snapshots_dir` (other than `snap` itself) that are still referenced,
 /// mapped to their size. Used both by [`plan`] (to pick an initial set of candidate blobs
 /// to lock) and, recomputed, by [`apply`] (to make the final call on what's actually still
@@ -299,13 +394,26 @@ pub(crate) fn plan(cache_dir: &Path, repo_folder: &str, revision: &str) -> HFRes
     // Windows-copy case handled there.
     let snap_canon = std::fs::canonicalize(&snap).ok();
     let blobs_dir_canon = std::fs::canonicalize(repo.join("blobs")).ok();
+    let store = shared_blobs::store_dir(cache_dir);
+    let shared = match (&store, &blobs_dir_canon) {
+        (Some(store), Some(blobs_dir)) => collect_shared_links(store, blobs_dir, &snap),
+        _ => HashMap::new(),
+    };
 
-    let doomed_etags = doomed
+    let mut doomed_etags: Vec<String> = doomed
         .keys()
         .filter(|path| blobs_dir_canon.as_ref().is_some_and(|b| path.starts_with(b)))
         .filter_map(|path| path.file_name())
+        .chain(shared.values().flatten().filter_map(|link| link.file_name()))
         .map(|etag| etag.to_string_lossy().into_owned())
         .collect();
+    if let (Some(store), Some(blobs_dir)) = (&store, &blobs_dir_canon)
+        && is_only_snapshot(&snapshots_dir, &snap)
+    {
+        doomed_etags.extend(store_link_etags(store, blobs_dir));
+    }
+    doomed_etags.sort();
+    doomed_etags.dedup();
 
     Ok(DeletePlan {
         repo,
@@ -316,6 +424,9 @@ pub(crate) fn plan(cache_dir: &Path, repo_folder: &str, revision: &str) -> HFRes
         snap_canon,
         blobs_dir_canon,
         doomed_etags,
+        cache_dir: cache_dir.to_path_buf(),
+        store,
+        shared,
     })
 }
 
@@ -335,7 +446,10 @@ pub(crate) fn apply(plan: DeletePlan) -> HFResult<ApplyOutcome> {
         doomed,
         snap_canon,
         blobs_dir_canon,
-        doomed_etags: _,
+        doomed_etags,
+        cache_dir,
+        store,
+        shared,
     } = plan;
 
     let removal = std::fs::remove_dir_all(&snap);
@@ -363,6 +477,15 @@ pub(crate) fn apply(plan: DeletePlan) -> HFResult<ApplyOutcome> {
         if keep.contains_key(&path) {
             continue;
         }
+        if let (Some(store), Some(links)) = (&store, shared.get(&path)) {
+            // Shared-blob store: unlink this repo's `blobs/<etag>` links, then delete the
+            // payload only if no other repo still references it.
+            for link in links.iter().filter(|link| etag_is_locked(&doomed_etags, link)) {
+                try_delete(link, "blob")?;
+            }
+            freed += shared_blobs::sweep(&cache_dir, store, &path);
+            continue;
+        }
         if blobs_dir_canon.as_ref().is_some_and(|b| path.starts_with(b)) {
             // Unix: pointer files are symlinks, so `path` is the real blob under `blobs/`,
             // one of `doomed_etags` whose lock the caller holds for the duration of this call.
@@ -382,6 +505,10 @@ pub(crate) fn apply(plan: DeletePlan) -> HFResult<ApplyOutcome> {
     }
 
     freed += remove_dir_and_size(&repo.join(".no_exist").join(&commit), "no_exist")?;
+
+    if let (Some(store), Some(blobs_dir)) = (&store, &blobs_dir_canon) {
+        freed += sweep_leftover_store_links(&cache_dir, store, &snapshots_dir, blobs_dir, &doomed_etags)?;
+    }
 
     let repo_removed = remove_repo_if_empty(&repo);
 
