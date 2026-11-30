@@ -667,6 +667,16 @@ impl<T: RepoType> HFRepository<T> {
             self.hf_client.http_client().get(&url).headers(dl_headers.clone()).send()
         })
         .await?;
+        let response = self
+            .hf_client
+            .check_response(
+                response,
+                Some(&repo_path),
+                crate::error::NotFoundContext::Entry {
+                    path: params.filename.clone(),
+                },
+            )
+            .await?;
         stream_response_to_file_with_progress(
             response,
             &incomplete_path,
@@ -1435,6 +1445,37 @@ mod tests {
         assert!(paths.iter().all(|path| path == &paths[0]));
         assert_eq!(std::fs::read(&paths[0]).unwrap(), b"downloaded");
         assert_eq!(get_count.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn cache_download_does_not_store_failed_get_body() {
+        let redirect = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {{endpoint}}/cdn/model.bin\r\nX-Repo-Commit: {TEST_COMMIT}\r\nX-Linked-Etag: \"{TEST_ETAG}\"\r\nX-Linked-Size: 10\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let (hub, server) = mock_hub(&[
+            ("HEAD /owner/repo/resolve/main/model.bin HTTP/1.1", &redirect),
+            ("GET /owner/repo/resolve/main/model.bin HTTP/1.1", &redirect),
+            (
+                "GET /cdn/model.bin HTTP/1.1",
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 13\r\nConnection: close\r\n\r\nAccess Denied",
+            ),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let client = HFClientBuilder::new()
+            .endpoint(hub.endpoint())
+            .cache_dir(dir.path())
+            .retry_max_attempts(0)
+            .build()
+            .unwrap();
+
+        let result = client.model("owner", "repo").download_file().filename("model.bin").send().await;
+        server.abort();
+
+        assert!(matches!(result, Err(HFError::Forbidden { .. })), "unexpected result: {result:?}");
+        let repo_folder = "models--owner--repo";
+        assert!(!cache::blob_path(dir.path(), repo_folder, TEST_ETAG).exists());
+        assert!(!cache::snapshot_path(dir.path(), repo_folder, TEST_COMMIT, "model.bin").exists());
     }
 
     async fn start_metadata_server(get_count: Arc<AtomicUsize>) -> String {
