@@ -10,8 +10,8 @@ pub fn hf_home() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
         return PathBuf::from(xdg).join("huggingface");
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    PathBuf::from(home).join(".cache/huggingface")
+    let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
+    home.join(".cache").join("huggingface")
 }
 
 pub fn resolve_cache_dir() -> PathBuf {
