@@ -1831,4 +1831,122 @@ mod tests {
         assert!(!sent_any(&requests, "/discussions"), "{requests:?}");
         assert!(sent_any(&requests, "/commits/main"), "{requests:?}");
     }
+
+    fn folder_with_files(count: usize) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..count {
+            std::fs::write(dir.path().join(format!("f{index:04}.txt")), b"x").unwrap();
+        }
+        dir
+    }
+
+    #[tokio::test]
+    async fn upload_folder_streams_a_multi_chunk_walk_into_several_commits() {
+        let files = 3 * PREUPLOAD_BATCH_SIZE;
+        let dir = folder_with_files(files);
+        let (endpoint, requests, commit_bodies) = spawn_hub(HubConfig::default()).await;
+        test_client(endpoint)
+            .model("owner", "repo")
+            .upload_folder()
+            .folder_path(dir.path())
+            .path_in_repo("data")
+            .send()
+            .await
+            .unwrap();
+        let commits = commit_files(&requests);
+        assert!(commits.len() >= 2, "{commits:?}");
+        assert_eq!(commits.iter().sum::<usize>(), files);
+        let committed: Vec<String> = commit_bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|body| entry_paths(body, "file"))
+            .collect();
+        let expected: Vec<String> = (0..files).map(|index| format!("data/f{index:04}.txt")).collect();
+        assert_eq!(committed, expected);
+    }
+
+    #[tokio::test]
+    async fn upload_folder_missing_folder_fails_before_any_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let (endpoint, requests, _) = spawn_hub(HubConfig::default()).await;
+        let capture = Arc::new(LifecycleProgress::default());
+        let result = test_client(endpoint)
+            .model("owner", "repo")
+            .upload_folder()
+            .folder_path(&missing)
+            .delete_patterns(vec!["*".to_string()])
+            .progress(capture.clone())
+            .send()
+            .await;
+        assert!(
+            matches!(&result, Err(HFError::InvalidParameter(message)) if message.contains(&*missing.to_string_lossy())),
+            "{result:?}"
+        );
+        assert!(requests.lock().unwrap().is_empty(), "{:?}", requests.lock().unwrap());
+        assert!(capture.0.lock().unwrap().is_empty());
+    }
+
+    #[derive(Default)]
+    struct EventOrder(Mutex<Vec<&'static str>>);
+
+    impl ProgressHandler for EventOrder {
+        fn on_progress(&self, event: &ProgressEvent) {
+            let name = match event {
+                ProgressEvent::Upload(UploadEvent::Start { .. }) => "start",
+                ProgressEvent::Upload(UploadEvent::Committing) => "committing",
+                ProgressEvent::Upload(UploadEvent::CommitCompleted { .. }) => "commit_completed",
+                ProgressEvent::Upload(UploadEvent::Complete) => "complete",
+                _ => return,
+            };
+            self.0.lock().unwrap().push(name);
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_folder_of_exactly_target_files_emits_events_in_order() {
+        let target = COMMIT_SIZE_SCALE[INITIAL_COMMIT_SIZE_INDEX];
+        let dir = folder_with_files(target);
+        let (endpoint, requests, _) = spawn_hub(HubConfig::default()).await;
+        let capture = Arc::new(EventOrder::default());
+        test_client(endpoint)
+            .model("owner", "repo")
+            .upload_folder()
+            .folder_path(dir.path())
+            .progress(capture.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(commit_files(&requests), vec![target]);
+        let events = capture.0.lock().unwrap().clone();
+        assert_eq!(events, ["start", "committing", "commit_completed", "complete"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upload_folder_walk_error_makes_no_deletes_and_names_the_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = folder_with_files(2 * PREUPLOAD_BATCH_SIZE + 10);
+        let locked = dir.path().join("z_locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("inner.txt"), b"x").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&locked).is_ok() {
+            return;
+        }
+        let (endpoint, requests, commit_bodies) = spawn_hub(HubConfig::default()).await;
+        let result = test_client(endpoint)
+            .model("owner", "repo")
+            .upload_folder()
+            .folder_path(dir.path())
+            .delete_patterns(vec!["*".to_string()])
+            .send()
+            .await;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(&result, Err(HFError::LocalIo { path, .. }) if path == &locked), "{result:?}");
+        assert!(!commit_files(&requests).is_empty(), "{requests:?}");
+        let bodies = commit_bodies.lock().unwrap().clone();
+        assert!(bodies.iter().all(|body| entry_paths(body, "deletedFile").is_empty()));
+    }
 }
