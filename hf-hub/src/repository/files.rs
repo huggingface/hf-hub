@@ -222,6 +222,60 @@ impl CommitOperation {
     }
 }
 
+/// File added by [`HFRepository::upload_operations`].
+///
+/// Unlike [`CommitOperation`], it can only add or replace a file: remote deletions go through the
+/// `delete_patterns` argument instead.
+///
+/// ```rust,no_run
+/// use hf_hub::repository::UploadOperation;
+///
+/// let ops = vec![
+///     UploadOperation::file("model.safetensors", "/local/path/model.safetensors"),
+///     UploadOperation::bytes("config.json", br#"{"vocab_size":50257}"#.as_slice()),
+/// ];
+/// # let _ = ops;
+/// ```
+#[cfg(not(target_family = "wasm"))]
+#[derive(Debug, Clone)]
+pub struct UploadOperation {
+    /// Destination path within the repository.
+    pub path_in_repo: String,
+    /// Source of the uploaded contents.
+    pub source: AddSource,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl UploadOperation {
+    /// Upload operation for any [`AddSource`].
+    pub fn new(path_in_repo: impl Into<String>, source: AddSource) -> Self {
+        Self {
+            path_in_repo: path_in_repo.into(),
+            source,
+        }
+    }
+
+    /// Upload operation backed by a local file path. See [`CommitOperation::add_file`].
+    pub fn file(path_in_repo: impl Into<String>, source: impl Into<PathBuf>) -> Self {
+        Self::new(path_in_repo, AddSource::file(source))
+    }
+
+    /// Upload operation backed by in-memory bytes. See [`CommitOperation::add_bytes`].
+    pub fn bytes(path_in_repo: impl Into<String>, source: impl Into<Bytes>) -> Self {
+        Self::new(path_in_repo, AddSource::bytes(source))
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl From<UploadOperation> for CommitOperation {
+    fn from(operation: UploadOperation) -> Self {
+        CommitOperation::Add {
+            path_in_repo: operation.path_in_repo,
+            source: operation.source,
+        }
+    }
+}
+
 /// Stream of byte chunks produced by a [`StreamSource`].
 ///
 /// `Send` on native targets; the bound is dropped on wasm, where streams
@@ -230,10 +284,6 @@ impl CommitOperation {
 pub type SourceByteStream = Pin<Box<dyn Stream<Item = HFResult<Bytes>> + Send>>;
 #[cfg(target_family = "wasm")]
 pub type SourceByteStream = Pin<Box<dyn Stream<Item = HFResult<Bytes>>>>;
-
-/// Stream of add operations consumed by [`HFRepository::upload_operations`].
-#[cfg(not(target_family = "wasm"))]
-pub type CommitOperationStream = Pin<Box<dyn Stream<Item = HFResult<CommitOperation>> + Send>>;
 
 /// Factory that produces a fresh [`SourceByteStream`] each time `open` is called.
 ///

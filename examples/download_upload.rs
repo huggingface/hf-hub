@@ -14,7 +14,7 @@
 use std::io::Write;
 
 use futures::StreamExt;
-use hf_hub::repository::{AddSource, CommitOperation};
+use hf_hub::repository::{AddSource, UploadOperation};
 use hf_hub::{HFClient, RepoTypeModel};
 
 #[tokio::main]
@@ -155,13 +155,13 @@ async fn main() -> hf_hub::HFResult<()> {
         .await?;
     println!("Uploaded folder: {:?}", commit.commit_url);
 
-    // Upload a stream of add operations
+    // Upload a stream of generated files
     let operations = futures::stream::iter(
-        (0..10).map(|i| Ok(CommitOperation::add_bytes(format!("generated/{i}.txt"), format!("file {i}").into_bytes()))),
+        (0..10).map(|i| Ok(UploadOperation::bytes(format!("generated/{i}.txt"), format!("file {i}").into_bytes()))),
     );
     let commit = repo
         .upload_operations()
-        .operations(Box::pin(operations))
+        .operations(operations)
         .commit_message("Upload generated files")
         .send()
         .await?;

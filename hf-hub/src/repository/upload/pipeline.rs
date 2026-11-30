@@ -4,28 +4,33 @@
 //! Mirrors `huggingface_hub`'s upload pipeline: add operations are pulled from a stream,
 //! classified via the `preupload` endpoint in chunks, and grouped into adaptively-sized batches. A coordinator uploads
 //! each batch's LFS content via xet while a committer commits the previous batch, so transfer and commit
-//! round-trips overlap. A small folder lands as a single commit; a large one as several commits. With
-//! `create_pr`, the pull request is opened right before the first commit and every commit targets its
-//! `refs/pr/N` ref.
+//! round-trips overlap. Files the Hub reports as unchanged or ignored are dropped before committing. A small
+//! folder lands as a single commit; a large one as several commits. Remote deletes ride the final commit, so
+//! an upload that fails midway never deletes anything. With `create_pr`, the pull request is opened right
+//! before the first commit and every commit targets its `refs/pr/N` ref.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures::channel::mpsc;
-use futures::{FutureExt, SinkExt, StreamExt};
+use futures::{FutureExt, SinkExt, Stream, StreamExt};
+use globset::GlobSet;
 use serde::Deserialize;
 
-use super::{CreateCommitParams, UploadOperationsParams, prepare_source};
+use super::walk::compile_patterns;
+use super::{CreateCommitParams, PreuploadFileInfo, UploadOperationsParams, git_blob_sha1, prepare_source};
 use crate::constants;
 use crate::error::{HFError, HFResult, NotFoundContext};
 use crate::progress::{EmitEvent, Progress, ProgressEvent, ProgressHandler, UploadEvent};
-use crate::repository::files::matches_any_glob;
 use crate::repository::{
-    AddSource, CommitInfo, CommitOperation, CommitOperationStream, HFRepository, RepoTreeEntry, RepoType,
+    AddSource, CommitInfo, CommitOperation, HFRepository, RepoTreeEntry, RepoType, UploadOperation,
 };
+
+pub(super) type UploadOperationStream = Pin<Box<dyn Stream<Item = HFResult<UploadOperation>> + Send>>;
 
 /// Files classified per `preupload` call.
 const PREUPLOAD_BATCH_SIZE: usize = 256;
@@ -257,10 +262,24 @@ impl ProgressHandler for AggregatingProgress {
 }
 
 /// A batch whose LFS content is uploaded and is ready to commit.
+#[derive(Default)]
 struct CommitJob {
     adds: Vec<CommitOperation>,
     lfs_uploaded: HashMap<String, (String, u64)>,
+    /// Remote deletes; only the final job carries any.
+    deletes: Vec<CommitOperation>,
     is_last: bool,
+}
+
+impl CommitJob {
+    /// Marks this as the upload's final job, carrying every delete not superseded by an upload.
+    fn finish(&mut self, pending_deletes: &mut BTreeSet<String>) {
+        self.is_last = true;
+        self.deletes = std::mem::take(pending_deletes)
+            .into_iter()
+            .map(CommitOperation::delete)
+            .collect();
+    }
 }
 
 /// Settings shared by every batch of one upload.
@@ -277,7 +296,7 @@ struct PipelineContext<'a> {
 impl<T: RepoType> HFRepository<T> {
     pub(super) async fn upload_operations_pipeline(
         &self,
-        operations: CommitOperationStream,
+        operations: UploadOperationStream,
         params: UploadOperationsParams,
     ) -> HFResult<CommitInfo> {
         self.upload_operations_pipeline_tuned(operations, params, MAX_COMMIT_INTERVAL, INITIAL_COMMIT_SIZE_INDEX)
@@ -286,7 +305,7 @@ impl<T: RepoType> HFRepository<T> {
 
     async fn upload_operations_pipeline_tuned(
         &self,
-        operations: CommitOperationStream,
+        operations: UploadOperationStream,
         params: UploadOperationsParams,
         max_commit_interval: Duration,
         initial_commit_size_index: usize,
@@ -300,21 +319,18 @@ impl<T: RepoType> HFRepository<T> {
                  upload_folder are always opened against the default branch; don't set revision when create_pr=true"
             )));
         }
+        let delete_patterns = params
+            .delete_patterns
+            .as_deref()
+            .map(|patterns| compile_patterns(patterns.iter().map(String::as_str)))
+            .transpose()?;
         let revision = params.revision.as_deref().unwrap_or(constants::DEFAULT_REVISION);
         let commit_message = params.commit_message.as_deref().unwrap_or("Upload files");
 
-        let mut delete_operations = Vec::new();
-        if let Some(ref delete_patterns) = params.delete_patterns {
-            let stream = self.list_tree().revision(revision.to_string()).recursive(true).send()?;
-            futures::pin_mut!(stream);
-            while let Some(entry) = stream.next().await {
-                if let RepoTreeEntry::File { path, .. } = entry?
-                    && matches_any_glob(delete_patterns, &path)
-                {
-                    delete_operations.push(CommitOperation::delete(path));
-                }
-            }
-        }
+        let pending_deletes = match &delete_patterns {
+            Some(patterns) => self.list_delete_candidates(revision, &params.delete_root, patterns).await?,
+            None => BTreeSet::new(),
+        };
 
         params.progress.emit(UploadEvent::Start {
             total_files: 0,
@@ -334,11 +350,10 @@ impl<T: RepoType> HFRepository<T> {
 
         // Zero buffer: one ready batch may wait while the next one uploads.
         let (job_sender, job_receiver) = mpsc::channel::<CommitJob>(0);
-        let coordinator = std::pin::pin!(self.coordinate(operations, &context, job_sender));
+        let coordinator = std::pin::pin!(self.coordinate(operations, &context, pending_deletes, job_sender));
         let committer = std::pin::pin!(self.commit_batches(
             job_receiver,
             &context,
-            delete_operations,
             CommitState::new(revision.to_string(), params.parent_commit),
             commit_message,
             params.commit_description.as_deref(),
@@ -354,8 +369,8 @@ impl<T: RepoType> HFRepository<T> {
                 }
                 Err(err)
             },
-            futures::future::Either::Right((Ok(info), coordinator)) => coordinator.await.map(|()| info),
-            futures::future::Either::Right((Err(err), _)) => Err(err),
+            // The committer can only finish first by failing: otherwise it waits for the coordinator's job sender.
+            futures::future::Either::Right((result, _)) => result,
         };
         let info = match result {
             Ok(info) => info,
@@ -381,16 +396,40 @@ impl<T: RepoType> HFRepository<T> {
         Ok(info)
     }
 
+    /// Remote files under `delete_root` whose path relative to it matches `patterns`, like
+    /// `huggingface_hub`'s `_prepare_folder_deletions`. The root `.gitattributes` is always kept.
+    async fn list_delete_candidates(
+        &self,
+        revision: &str,
+        delete_root: &str,
+        patterns: &GlobSet,
+    ) -> HFResult<BTreeSet<String>> {
+        let stream = self.list_tree().revision(revision.to_string()).recursive(true).send()?;
+        futures::pin_mut!(stream);
+        let mut candidates = BTreeSet::new();
+        while let Some(entry) = stream.next().await {
+            if let RepoTreeEntry::File { path, .. } = entry?
+                && path != ".gitattributes"
+                && path
+                    .strip_prefix(delete_root)
+                    .is_some_and(|relative| patterns.is_match(relative))
+            {
+                candidates.insert(path);
+            }
+        }
+        Ok(candidates)
+    }
+
     async fn coordinate(
         &self,
-        mut operations: CommitOperationStream,
+        mut operations: UploadOperationStream,
         context: &PipelineContext<'_>,
+        mut pending_deletes: BTreeSet<String>,
         mut job_sender: mpsc::Sender<CommitJob>,
     ) -> HFResult<()> {
         let mut batch = BatchAccumulator::new();
         let mut chunk = Vec::with_capacity(PREUPLOAD_BATCH_SIZE);
         let mut chunk_started_at = None;
-        let mut sent_any = false;
         loop {
             let mut deadline_passed = false;
             let mut stream_done = false;
@@ -408,7 +447,7 @@ impl<T: RepoType> HFRepository<T> {
                 let deadline = oldest_pending.map(|started| started + context.max_commit_interval);
                 match next_before(&mut operations, deadline).await {
                     Some(Some(operation)) => {
-                        chunk.push(require_add(operation?)?);
+                        chunk.push(accept_operation(operation, &mut pending_deletes)?);
                         chunk_started_at.get_or_insert_with(Instant::now);
                     },
                     Some(None) => {
@@ -426,101 +465,111 @@ impl<T: RepoType> HFRepository<T> {
             let mut deferred_error = None;
             if target_reached && chunk.len() < PREUPLOAD_BATCH_SIZE {
                 match operations.next().now_or_never() {
-                    Some(Some(operation)) => match operation.and_then(require_add) {
-                        Ok(add) => chunk.push(add),
+                    Some(Some(operation)) => match accept_operation(operation, &mut pending_deletes) {
+                        Ok(operation) => chunk.push(operation),
                         Err(err) => deferred_error = Some(err),
                     },
                     Some(None) => stream_done = true,
                     None => {},
                 }
             }
-            let prepared = self.classify_chunk(&chunk, context).await?;
-            chunk.clear();
+            let prepared = self.classify_chunk(&mut chunk, context).await?;
             chunk_started_at = None;
             let prepared_count = prepared.len();
             for (index, add) in prepared.into_iter().enumerate() {
                 if let Some(ready) = push_and_take_ready(&mut batch, add, context.commit_size.current()) {
-                    let is_last = stream_done && index + 1 == prepared_count;
-                    let job = self.upload_batch(ready, context, is_last).await?;
+                    let mut job = self.upload_batch(ready, context).await?;
+                    if stream_done && index + 1 == prepared_count {
+                        job.finish(&mut pending_deletes);
+                    }
                     send_job(&mut job_sender, job).await?;
-                    sent_any = true;
                 }
             }
             if let Some(err) = deferred_error {
                 return Err(err);
             }
             if stream_done {
-                let job = if !batch.adds.is_empty() {
-                    self.upload_batch(batch, context, true).await?
-                } else if !sent_any {
-                    // Empty stream: the committer still owes a deletes-only commit, if any.
-                    CommitJob {
-                        adds: Vec::new(),
-                        lfs_uploaded: HashMap::new(),
-                        is_last: true,
-                    }
+                let mut job = if !batch.adds.is_empty() {
+                    self.upload_batch(batch, context).await?
+                } else if !pending_deletes.is_empty() {
+                    CommitJob::default()
                 } else {
                     return Ok(());
                 };
+                job.finish(&mut pending_deletes);
                 return send_job(&mut job_sender, job).await;
             }
             let batch_expired = batch.started_at.elapsed() >= context.max_commit_interval;
             if !batch.adds.is_empty()
                 && (deadline_passed || batch_expired || batch.should_flush(context.commit_size.current()))
             {
-                let job = self.upload_batch(batch.take(), context, false).await?;
+                let job = self.upload_batch(batch.take(), context).await?;
                 send_job(&mut job_sender, job).await?;
-                sent_any = true;
             }
         }
     }
 
+    /// Classify (and drain) a chunk of operations via `preupload`, dropping files the Hub ignores or
+    /// already holds with identical content.
     async fn classify_chunk(
         &self,
-        chunk: &[(String, AddSource)],
+        chunk: &mut Vec<UploadOperation>,
         context: &PipelineContext<'_>,
     ) -> HFResult<Vec<PreparedAdd>> {
         if chunk.is_empty() {
             return Ok(Vec::new());
         }
-        let mut prepared: Vec<(String, AddSource, u64, Vec<u8>, String)> = Vec::with_capacity(chunk.len());
-        for (path_in_repo, source) in chunk {
-            let (size, sample, sha256) = prepare_source(source).await?;
-            prepared.push((path_in_repo.clone(), source.clone(), size, sample, sha256));
-        }
-        if let Some(aggregator) = &context.aggregator {
-            aggregator.add_discovered_bytes(prepared.iter().map(|(_, _, size, ..)| size).sum());
+        let mut prepared: Vec<(UploadOperation, u64, Vec<u8>, String)> = Vec::with_capacity(chunk.len());
+        for operation in chunk.drain(..) {
+            let (size, sample, sha256) = prepare_source(&operation.source).await?;
+            prepared.push((operation, size, sample, sha256));
         }
         let files: Vec<(&str, u64, &[u8])> = prepared
             .iter()
-            .map(|(path, _, size, sample, _)| (path.as_str(), *size, sample.as_slice()))
+            .map(|(operation, size, sample, _)| (operation.path_in_repo.as_str(), *size, sample.as_slice()))
             .collect();
-        let upload_modes = self
+        let preupload_files = self
             .fetch_upload_modes(&self.repo_path(), self.repo_type.plural(), context.revision, &files, context.create_pr)
             .await?;
-        Ok(prepared
-            .into_iter()
-            .map(|(path_in_repo, source, size, _, sha256)| {
-                let lfs = size > 0 && upload_modes.get(&path_in_repo).is_some_and(|mode| mode == "lfs");
-                PreparedAdd {
-                    path_in_repo,
-                    source,
-                    size,
-                    sha256,
-                    lfs,
+        let preupload_by_path: HashMap<&str, &PreuploadFileInfo> =
+            preupload_files.iter().map(|file| (file.path.as_str(), file)).collect();
+
+        let mut kept = Vec::with_capacity(prepared.len());
+        for (operation, size, _, sha256) in prepared {
+            let info = preupload_by_path.get(operation.path_in_repo.as_str());
+            if info.is_some_and(|info| info.should_ignore) {
+                tracing::debug!(path = operation.path_in_repo.as_str(), "skipping file ignored by the Hub");
+                continue;
+            }
+            let lfs = size > 0 && info.is_some_and(|info| info.upload_mode == "lfs");
+            if let Some(remote_oid) = info.and_then(|info| info.oid.as_deref()) {
+                let unchanged = if lfs {
+                    remote_oid == sha256
+                } else {
+                    remote_oid == git_blob_sha1(&operation.source, size).await?
+                };
+                if unchanged {
+                    tracing::debug!(path = operation.path_in_repo.as_str(), "skipping unchanged file");
+                    continue;
                 }
-            })
-            .collect())
+            }
+            kept.push(PreparedAdd {
+                path_in_repo: operation.path_in_repo,
+                source: operation.source,
+                size,
+                sha256,
+                lfs,
+            });
+        }
+        if let Some(aggregator) = &context.aggregator {
+            aggregator.add_discovered_bytes(kept.iter().map(|add| add.size).sum());
+        }
+        Ok(kept)
     }
 
     /// Upload a batch's LFS files via xet and assemble its commit job. When the Hub does not
     /// offer xet transfer, LFS files fall back to inline upload, matching `create_commit`.
-    async fn upload_batch(
-        &self,
-        batch: BatchAccumulator,
-        context: &PipelineContext<'_>,
-        is_last: bool,
-    ) -> HFResult<CommitJob> {
+    async fn upload_batch(&self, batch: BatchAccumulator, context: &PipelineContext<'_>) -> HFResult<CommitJob> {
         let duplicates = duplicate_paths(batch.adds.iter().map(|add| add.path_in_repo.as_str()));
         if !duplicates.is_empty() {
             tracing::warn!(
@@ -536,13 +585,14 @@ impl<T: RepoType> HFRepository<T> {
         for add in batch.adds {
             batch_content_bytes += add.size;
             if add.lfs {
-                xet_files.push((add.path_in_repo.clone(), add.source.clone()));
                 lfs_uploaded.insert(add.path_in_repo.clone(), (add.sha256, add.size));
+                xet_files.push((add.path_in_repo, add.source));
+            } else {
+                adds.push(CommitOperation::Add {
+                    path_in_repo: add.path_in_repo,
+                    source: add.source,
+                });
             }
-            adds.push(CommitOperation::Add {
-                path_in_repo: add.path_in_repo,
-                source: add.source,
-            });
         }
 
         if !xet_files.is_empty() {
@@ -571,6 +621,11 @@ impl<T: RepoType> HFRepository<T> {
                 );
                 lfs_uploaded.clear();
             }
+            adds.extend(
+                xet_files
+                    .into_iter()
+                    .map(|(path_in_repo, source)| CommitOperation::Add { path_in_repo, source }),
+            );
         }
         if let Some(aggregator) = &context.aggregator {
             aggregator.finish_batch(batch_content_bytes);
@@ -579,16 +634,14 @@ impl<T: RepoType> HFRepository<T> {
         Ok(CommitJob {
             adds,
             lfs_uploaded,
-            is_last,
+            ..CommitJob::default()
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn commit_batches(
         &self,
         mut job_receiver: mpsc::Receiver<CommitJob>,
         context: &PipelineContext<'_>,
-        mut pending_deletes: Vec<CommitOperation>,
         mut state: CommitState,
         commit_message: &str,
         commit_description: Option<&str>,
@@ -596,63 +649,70 @@ impl<T: RepoType> HFRepository<T> {
     ) -> HFResult<CommitInfo> {
         let mut last_info: Option<CommitInfo> = None;
         while let Some(job) = job_receiver.next().await {
-            if job.is_last && !context.committing_emitted.swap(true, Ordering::Relaxed) {
+            let CommitJob {
+                adds,
+                lfs_uploaded,
+                mut deletes,
+                is_last,
+            } = job;
+            if is_last && !context.committing_emitted.swap(true, Ordering::Relaxed) {
                 progress.emit(UploadEvent::Committing);
             }
-            let mut pending_pieces = VecDeque::from([job.adds]);
-            while let Some(adds) = pending_pieces.pop_front() {
-                let delete_count = if state.committed == 0 { pending_deletes.len() } else { 0 };
-                if adds.is_empty() && delete_count == 0 {
+            let mut pending_pieces = VecDeque::from([adds]);
+            while let Some(mut operations) = pending_pieces.pop_front() {
+                let add_count = operations.len();
+                if pending_pieces.is_empty() {
+                    operations.append(&mut deletes);
+                }
+                if operations.is_empty() {
                     continue;
                 }
                 if context.create_pr && state.pr_num.is_none() {
-                    // Opened explicitly (and lazily, so an empty upload opens none) rather than via
-                    // `?create_pr=1`, so a retried commit can never open a second pull request.
+                    // Opened explicitly (and lazily, so an upload with nothing to commit opens none) rather
+                    // than via `?create_pr=1`, so a retried commit can never open a second pull request.
                     let pr_num = self.create_pull_request(commit_message, commit_description).await?;
                     let _ = context.opened_pr.set(pr_num);
                     state.record_pr(pr_num);
+                    progress.emit(UploadEvent::PullRequestOpened {
+                        pr_num,
+                        pr_url: self.pr_url(pr_num),
+                    });
                 }
 
-                let mut operations = pending_deletes[..delete_count].to_vec();
-                operations.extend(adds);
-                let add_count = operations.len() - delete_count;
                 let started_at = Instant::now();
                 let result = self
                     .create_commit_impl(CreateCommitParams {
-                        operations: operations.clone(),
+                        operations: Cow::Borrowed(&operations),
                         commit_message: state.message_for_next_commit(commit_message).into_owned(),
                         commit_description: commit_description.map(str::to_owned),
                         revision: Some(state.revision.clone()),
                         create_pr: false,
                         parent_commit: state.parent_for_next_commit().map(str::to_owned),
                         progress: None,
-                        pre_uploaded_lfs: Some(job.lfs_uploaded.clone()),
+                        pre_uploaded_lfs: Some(&lfs_uploaded),
                     })
                     .await;
                 let info = match result {
                     Ok(info) => info,
                     Err(err) => {
-                        context.commit_size.record_failure();
-                        let adds = operations.split_off(delete_count);
-                        if adds.len() <= COMMIT_SIZE_SCALE[0] {
+                        if add_count <= COMMIT_SIZE_SCALE[0] || is_non_retryable_commit_error(&err) {
                             return Err(err);
                         }
+                        context.commit_size.record_failure();
+                        deletes = operations.split_off(add_count);
                         tracing::warn!(
-                            files = adds.len(),
+                            files = add_count,
                             retry_commit_size = context.commit_size.current(),
                             error = %err,
                             "commit failed; retrying in smaller chunks"
                         );
-                        for piece in split_into_pieces(adds, context.commit_size.current()).into_iter().rev() {
+                        for piece in split_into_pieces(operations, context.commit_size.current()).into_iter().rev() {
                             pending_pieces.push_front(piece);
                         }
                         continue;
                     },
                 };
                 context.commit_size.record_success(started_at.elapsed(), add_count);
-                if delete_count > 0 {
-                    pending_deletes.clear();
-                }
                 state.committed += 1;
                 tracing::info!(
                     commit_index = state.committed - 1,
@@ -680,7 +740,7 @@ impl<T: RepoType> HFRepository<T> {
 
     /// Nothing was committed: mirror `create_commit` and describe the revision's current head.
     async fn head_commit_info(&self, revision: &str, commit_message: &str) -> HFResult<CommitInfo> {
-        tracing::warn!("no files to upload; skipping to prevent an empty commit");
+        tracing::warn!("no files changed; skipping to prevent an empty commit");
         let stream = self.list_commits().revision(revision.to_string()).limit(1).send()?;
         futures::pin_mut!(stream);
         let head = stream.next().await.transpose()?.map(|commit| commit.id);
@@ -745,14 +805,51 @@ fn split_into_pieces(mut operations: Vec<CommitOperation>, piece_size: usize) ->
     pieces
 }
 
-fn require_add(operation: CommitOperation) -> HFResult<(String, AddSource)> {
-    match operation {
-        CommitOperation::Add { path_in_repo, source } => Ok((path_in_repo, source)),
-        CommitOperation::Delete { path_in_repo } => Err(HFError::InvalidParameter(format!(
-            "upload_operations only accepts add operations, got a delete for {path_in_repo:?}; use delete_patterns \
-             to delete remote files"
-        ))),
+/// Commit failures that a smaller commit cannot fix: rejected credentials or permissions, a missing
+/// repository or revision, and conflicting or failed-precondition (e.g., `parent_commit`) commits.
+fn is_non_retryable_commit_error(err: &HFError) -> bool {
+    match err {
+        HFError::AuthRequired { .. }
+        | HFError::Forbidden { .. }
+        | HFError::RepoNotFound { .. }
+        | HFError::RevisionNotFound { .. }
+        | HFError::EntryNotFound { .. }
+        | HFError::Conflict { .. } => true,
+        HFError::Http { context } => matches!(context.status.as_u16(), 401 | 403 | 404 | 409 | 412),
+        _ => false,
     }
+}
+
+/// Validates an operation pulled from the stream and drops its path from the pending deletes: a
+/// path uploaded by this call is never deleted.
+fn accept_operation(
+    operation: HFResult<UploadOperation>,
+    pending_deletes: &mut BTreeSet<String>,
+) -> HFResult<UploadOperation> {
+    let mut operation = operation?;
+    normalize_path_in_repo(&mut operation.path_in_repo)?;
+    pending_deletes.remove(&operation.path_in_repo);
+    Ok(operation)
+}
+
+/// Mirrors `huggingface_hub`'s `_validate_path_in_repo`: drops a leading `/` or `./`, and rejects
+/// paths with `.` or `..` segments or inside a `.git` folder.
+fn normalize_path_in_repo(path_in_repo: &mut String) -> HFResult<()> {
+    let without_slash = path_in_repo.strip_prefix('/').unwrap_or(path_in_repo);
+    let normalized = without_slash.strip_prefix("./").unwrap_or(without_slash);
+    if normalized.is_empty() || normalized.split('/').any(|segment| segment == "." || segment == "..") {
+        return Err(HFError::InvalidParameter(format!(
+            "invalid path_in_repo {path_in_repo:?}: it must name a file and cannot contain `.` or `..` segments"
+        )));
+    }
+    if normalized.split('/').any(|segment| segment == ".git") {
+        return Err(HFError::InvalidParameter(format!(
+            "invalid path_in_repo {path_in_repo:?}: cannot upload files inside a `.git` folder"
+        )));
+    }
+    let stripped = path_in_repo.len() - normalized.len();
+    path_in_repo.drain(..stripped);
+    Ok(())
 }
 
 async fn send_job(job_sender: &mut mpsc::Sender<CommitJob>, job: CommitJob) -> HFResult<()> {
@@ -921,26 +1018,117 @@ mod tests {
         assert_eq!(state.pr_num, Some(7));
     }
 
-    /// Minimal Hub stand-in: every commit is rejected with 403, everything else succeeds. Records
-    /// each request line.
-    async fn spawn_rejecting_hub() -> (String, Arc<Mutex<Vec<String>>>) {
-        let (endpoint, requests, _) = spawn_hub(usize::MAX).await;
-        (endpoint, requests)
+    #[test]
+    fn path_in_repo_is_normalized_and_validated() {
+        let normalize = |path: &str| {
+            let mut path = path.to_string();
+            normalize_path_in_repo(&mut path).map(|()| path)
+        };
+        assert_eq!(normalize("/a/b.txt").unwrap(), "a/b.txt");
+        assert_eq!(normalize("./a.txt").unwrap(), "a.txt");
+        assert_eq!(normalize("a/.gitattributes").unwrap(), "a/.gitattributes");
+        for invalid in [
+            "",
+            "/",
+            ".",
+            "a/../b",
+            "../a",
+            "a/./b",
+            ".git/config",
+            "sub/.git/HEAD",
+            ".git",
+        ] {
+            assert!(matches!(normalize(invalid), Err(HFError::InvalidParameter(_))), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn non_retryable_errors_are_classified() {
+        let context = |status: u16| {
+            let response = http::Response::builder().status(status).body("").unwrap();
+            let response = reqwest::Response::from(response);
+            futures::executor::block_on(crate::error::HttpErrorContext::from_response(response))
+        };
+        assert!(is_non_retryable_commit_error(&HFError::Forbidden {
+            context: Box::new(context(403))
+        }));
+        assert!(is_non_retryable_commit_error(&HFError::Http {
+            context: Box::new(context(412))
+        }));
+        assert!(!is_non_retryable_commit_error(&HFError::Http {
+            context: Box::new(context(500))
+        }));
+        assert!(!is_non_retryable_commit_error(&HFError::Other("timeout".to_string())));
     }
 
     type Recorded = Arc<Mutex<Vec<String>>>;
 
-    /// Minimal Hub stand-in; the first `rejected_commits` commits get a 403, later ones succeed.
-    /// Records each request line, with the number of committed files and deletes appended to
-    /// successful commit requests, and every commit request body. The tree lists one `old.txt`.
-    async fn spawn_hub(rejected_commits: usize) -> (String, Recorded, Recorded) {
+    /// Behaviour of the fake Hub started by [`spawn_hub`].
+    #[derive(Clone)]
+    struct HubConfig {
+        /// The first `rejected_commits` commits fail with `reject_status`; later ones succeed.
+        rejected_commits: usize,
+        reject_status: &'static str,
+        /// Files listed by the tree endpoint.
+        tree: Vec<&'static str>,
+        /// Remote oid reported by `preupload`, per path.
+        remote_oids: HashMap<String, String>,
+        /// Paths `preupload` reports as ignored.
+        ignored: Vec<&'static str>,
+    }
+
+    impl Default for HubConfig {
+        fn default() -> Self {
+            Self {
+                rejected_commits: 0,
+                reject_status: "403 Forbidden",
+                tree: vec!["old.txt"],
+                remote_oids: HashMap::new(),
+                ignored: Vec::new(),
+            }
+        }
+    }
+
+    impl HubConfig {
+        fn preupload_response(&self, request_body: &[u8]) -> String {
+            let request: serde_json::Value = serde_json::from_slice(request_body).unwrap();
+            let files: Vec<serde_json::Value> = request["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|file| {
+                    let path = file["path"].as_str().unwrap();
+                    serde_json::json!({
+                        "path": path,
+                        "uploadMode": "regular",
+                        "shouldIgnore": self.ignored.contains(&path),
+                        "oid": self.remote_oids.get(path),
+                    })
+                })
+                .collect();
+            serde_json::json!({ "files": files }).to_string()
+        }
+
+        fn tree_response(&self) -> String {
+            let entries: Vec<serde_json::Value> = self
+                .tree
+                .iter()
+                .map(|path| serde_json::json!({"type": "file", "oid": "o", "size": 1, "path": path}))
+                .collect();
+            serde_json::Value::Array(entries).to_string()
+        }
+    }
+
+    /// Minimal Hub stand-in. Records each request line, with the number of committed files and
+    /// deletes appended to successful commit requests, and every commit request body.
+    async fn spawn_hub(config: HubConfig) -> (String, Recorded, Recorded) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let commit_bodies = Arc::new(Mutex::new(Vec::new()));
         let recorded = requests.clone();
         let recorded_bodies = commit_bodies.clone();
-        let mut remaining_rejections = rejected_commits;
+        let mut remaining_rejections = config.rejected_commits;
         tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else {
@@ -949,11 +1137,17 @@ mod tests {
                 let mut raw = Vec::new();
                 let mut buf = [0u8; 4096];
                 let header_end = loop {
-                    let read = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await.unwrap();
+                    let read = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await.unwrap_or(0);
+                    if read == 0 {
+                        break None;
+                    }
                     raw.extend_from_slice(&buf[..read]);
                     if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                        break pos + 4;
+                        break Some(pos + 4);
                     }
+                };
+                let Some(header_end) = header_end else {
+                    continue;
                 };
                 let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
                 let content_length: usize = head
@@ -966,61 +1160,99 @@ mod tests {
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(0);
                 while raw.len() < header_end + content_length {
-                    let read = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await.unwrap();
+                    let read = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await.unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
                     raw.extend_from_slice(&buf[..read]);
                 }
+                let request_body = &raw[header_end..];
                 let mut request_line = head.lines().next().unwrap_or_default().to_string();
                 let is_commit = request_line.contains("/commit/");
                 if is_commit {
                     recorded_bodies
                         .lock()
                         .unwrap()
-                        .push(String::from_utf8_lossy(&raw[header_end..]).to_string());
+                        .push(String::from_utf8_lossy(request_body).to_string());
                 }
                 let (status, body) = if is_commit && remaining_rejections == 0 {
-                    let commit_body = String::from_utf8_lossy(&raw[header_end..]);
+                    let commit_body = String::from_utf8_lossy(request_body);
                     let files = commit_body.matches(r#""key":"file""#).count();
                     let deletes = commit_body.matches(r#""key":"deletedFile""#).count();
                     request_line.push_str(&format!(" deletes={deletes} files={files}"));
-                    ("200 OK", r#"{"commitOid":"abc"}"#)
+                    ("200 OK", r#"{"commitOid":"abc"}"#.to_string())
                 } else if is_commit {
                     remaining_rejections = remaining_rejections.saturating_sub(1);
-                    ("403 Forbidden", r#"{"error":"no"}"#)
+                    (config.reject_status, r#"{"error":"no"}"#.to_string())
                 } else if request_line.contains("/tree/") {
-                    ("200 OK", r#"[{"type":"file","oid":"o","size":1,"path":"old.txt"}]"#)
+                    ("200 OK", config.tree_response())
+                } else if request_line.contains("/commits/") {
+                    ("200 OK", r#"[{"id":"head0","authors":[],"title":"t","message":"m"}]"#.to_string())
                 } else if request_line.contains("/discussions") {
-                    ("200 OK", r#"{"num":3}"#)
+                    ("200 OK", r#"{"num":3}"#.to_string())
+                } else if request_line.contains("/preupload/") {
+                    ("200 OK", config.preupload_response(request_body))
                 } else {
-                    ("200 OK", r#"{"files":[]}"#)
+                    ("404 Not Found", r#"{"error":"unexpected request"}"#.to_string())
                 };
                 recorded.lock().unwrap().push(request_line);
                 let response = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
-                tokio::io::AsyncWriteExt::write_all(&mut sock, response.as_bytes())
-                    .await
-                    .unwrap();
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, response.as_bytes()).await;
             }
         });
         (format!("http://{addr}"), requests, commit_bodies)
     }
 
-    fn two_file_stream() -> CommitOperationStream {
+    fn test_client(endpoint: String) -> crate::HFClient {
+        crate::HFClient::builder()
+            .endpoint(endpoint)
+            .token("hf_test")
+            .retry_max_attempts(0)
+            .build()
+            .unwrap()
+    }
+
+    fn two_file_stream() -> UploadOperationStream {
         Box::pin(futures::stream::iter(
-            ["a.txt", "b.txt"].map(|path| Ok(CommitOperation::add_bytes(path, b"x".to_vec()))),
+            ["a.txt", "b.txt"].map(|path| Ok(UploadOperation::bytes(path, b"x".as_slice()))),
         ))
+    }
+
+    #[derive(Default)]
+    struct LifecycleProgress(Mutex<Vec<String>>);
+
+    impl ProgressHandler for LifecycleProgress {
+        fn on_progress(&self, event: &ProgressEvent) {
+            let name = match event {
+                ProgressEvent::Upload(UploadEvent::Committing) => "committing".to_string(),
+                ProgressEvent::Upload(UploadEvent::CommitCompleted { .. }) => "commit_completed".to_string(),
+                ProgressEvent::Upload(UploadEvent::PullRequestOpened { pr_num, pr_url }) => {
+                    format!("pr_opened {pr_num} {pr_url}")
+                },
+                ProgressEvent::Upload(UploadEvent::Complete) => "complete".to_string(),
+                _ => return,
+            };
+            self.0.lock().unwrap().push(name);
+        }
     }
 
     #[tokio::test]
     async fn pr_is_opened_before_first_commit_and_commit_error_variant_is_preserved() {
-        let (endpoint, requests) = spawn_rejecting_hub().await;
-        let client = crate::HFClient::builder().endpoint(endpoint).token("hf_test").build().unwrap();
-        let result = client
+        let (endpoint, requests, _) = spawn_hub(HubConfig {
+            rejected_commits: usize::MAX,
+            ..HubConfig::default()
+        })
+        .await;
+        let capture = Arc::new(LifecycleProgress::default());
+        let result = test_client(endpoint.clone())
             .model("owner", "repo")
             .upload_operations()
             .operations(two_file_stream())
             .create_pr(true)
+            .progress(capture.clone())
             .send()
             .await;
         assert!(matches!(result, Err(HFError::Forbidden { .. })), "got {result:?}");
@@ -1033,6 +1265,14 @@ mod tests {
         let commit_line = &requests[commit.unwrap()];
         assert!(commit_line.contains("/commit/refs%2Fpr%2F3"), "{commit_line}");
         assert!(!commit_line.contains("create_pr"), "{commit_line}");
+        let events = capture.0.lock().unwrap().clone();
+        assert_eq!(
+            events,
+            vec![
+                "committing".to_string(),
+                format!("pr_opened 3 {endpoint}/owner/repo/discussions/3")
+            ]
+        );
     }
 
     #[tokio::test]
@@ -1047,6 +1287,22 @@ mod tests {
             .send()
             .await;
         assert!(matches!(result, Err(HFError::InvalidParameter(_))));
+    }
+
+    #[tokio::test]
+    async fn invalid_delete_pattern_fails_before_any_request() {
+        let client = crate::HFClient::builder().endpoint("http://127.0.0.1:9").build().unwrap();
+        let result = client
+            .model("owner", "repo")
+            .upload_operations()
+            .operations(two_file_stream())
+            .delete_patterns(vec!["a[".to_string()])
+            .send()
+            .await;
+        assert!(
+            matches!(&result, Err(HFError::InvalidParameter(message)) if message.contains("\"a[\"")),
+            "{result:?}"
+        );
     }
 
     #[derive(Default)]
@@ -1100,12 +1356,6 @@ mod tests {
     }
 
     #[test]
-    fn require_add_rejects_deletes() {
-        assert!(require_add(CommitOperation::add_bytes("a", b"x".to_vec())).is_ok());
-        assert!(matches!(require_add(CommitOperation::delete("a")), Err(HFError::InvalidParameter(_))));
-    }
-
-    #[test]
     fn aggregating_progress_drops_inner_lifecycle_events() {
         let capture = Arc::new(CaptureProgress::default());
         let aggregator = AggregatingProgress::new(Progress::from(capture.clone()));
@@ -1128,6 +1378,33 @@ mod tests {
             .collect()
     }
 
+    fn commit_deletes(requests: &Mutex<Vec<String>>) -> Vec<usize> {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r.split_once(" deletes=")?.1.split_once(' ')?.0.parse().ok())
+            .collect()
+    }
+
+    fn commit_count(requests: &Mutex<Vec<String>>) -> usize {
+        requests.lock().unwrap().iter().filter(|r| r.contains("/commit/")).count()
+    }
+
+    fn sent_any(requests: &Mutex<Vec<String>>, needle: &str) -> bool {
+        requests.lock().unwrap().iter().any(|r| r.contains(needle))
+    }
+
+    /// Paths of one commit body's entries with the given NDJSON key (`file`, `deletedFile`, ...).
+    fn entry_paths(body: &str, key: &str) -> Vec<String> {
+        body.lines()
+            .skip(1)
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|line| line["key"] == key)
+            .map(|line| line["value"]["path"].as_str().unwrap().to_string())
+            .collect()
+    }
+
     async fn wait_for_commits(requests: &Mutex<Vec<String>>, count: usize) {
         tokio::time::timeout(Duration::from_secs(10), async {
             while commit_files(requests).len() < count {
@@ -1146,29 +1423,31 @@ mod tests {
             create_pr: false,
             parent_commit: None,
             delete_patterns: None,
+            delete_root: String::new(),
             progress: None,
         }
     }
 
-    type OperationSender = mpsc::UnboundedSender<HFResult<CommitOperation>>;
+    type OperationSender = mpsc::UnboundedSender<HFResult<UploadOperation>>;
 
     /// Starts an upload fed by a channel; the returned sender keeps the stream open until dropped.
     async fn start_channel_upload(
         max_commit_interval: Duration,
-    ) -> (OperationSender, tokio::task::JoinHandle<HFResult<CommitInfo>>, Arc<Mutex<Vec<String>>>) {
+    ) -> (OperationSender, tokio::task::JoinHandle<HFResult<CommitInfo>>, Recorded) {
         let (sender, upload, requests, _) =
-            start_tuned_upload(max_commit_interval, INITIAL_COMMIT_SIZE_INDEX, 0, upload_params()).await;
+            start_tuned_upload(max_commit_interval, INITIAL_COMMIT_SIZE_INDEX, HubConfig::default(), upload_params())
+                .await;
         (sender, upload, requests)
     }
 
     async fn start_tuned_upload(
         max_commit_interval: Duration,
         initial_commit_size_index: usize,
-        rejected_commits: usize,
+        hub: HubConfig,
         params: UploadOperationsParams,
     ) -> (OperationSender, tokio::task::JoinHandle<HFResult<CommitInfo>>, Recorded, Recorded) {
-        let (endpoint, requests, commit_bodies) = spawn_hub(rejected_commits).await;
-        let client = crate::HFClient::builder().endpoint(endpoint).token("hf_test").build().unwrap();
+        let (endpoint, requests, commit_bodies) = spawn_hub(hub).await;
+        let client = test_client(endpoint);
         let (sender, receiver) = mpsc::unbounded();
         let upload = tokio::spawn(async move {
             client
@@ -1184,8 +1463,30 @@ mod tests {
         (sender, upload, requests, commit_bodies)
     }
 
-    fn add_op(index: usize) -> HFResult<CommitOperation> {
-        Ok(CommitOperation::add_bytes(format!("f{index}.txt"), b"x".to_vec()))
+    /// Runs a whole upload of `paths` (each with content `x`) at the given commit size.
+    async fn run_upload(
+        paths: Vec<String>,
+        initial_commit_size_index: usize,
+        hub: HubConfig,
+        params: UploadOperationsParams,
+    ) -> (HFResult<CommitInfo>, Recorded, Recorded) {
+        let (sender, upload, requests, commit_bodies) =
+            start_tuned_upload(Duration::from_secs(3600), initial_commit_size_index, hub, params).await;
+        for path in paths {
+            sender
+                .unbounded_send(Ok(UploadOperation::bytes(path, b"x".as_slice())))
+                .unwrap();
+        }
+        drop(sender);
+        (upload.await.unwrap(), requests, commit_bodies)
+    }
+
+    fn file_names(range: std::ops::Range<usize>) -> Vec<String> {
+        range.map(|index| format!("f{index}.txt")).collect()
+    }
+
+    fn add_op(index: usize) -> HFResult<UploadOperation> {
+        Ok(UploadOperation::bytes(format!("f{index}.txt"), b"x".as_slice()))
     }
 
     #[tokio::test]
@@ -1221,15 +1522,7 @@ mod tests {
         let info = upload.await.unwrap().unwrap();
         assert_eq!(info.commit_oid.as_deref(), Some("abc"));
         assert_eq!(commit_files(&requests), vec![1]);
-        assert!(!requests.lock().unwrap().iter().any(|r| r.contains("/commits/")), "{requests:?}");
-    }
-    fn commit_deletes(requests: &Mutex<Vec<String>>) -> Vec<usize> {
-        requests
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|r| r.split_once(" deletes=")?.1.split_once(' ')?.0.parse().ok())
-            .collect()
+        assert!(!sent_any(&requests, "/commits/"), "{requests:?}");
     }
 
     fn commit_header(body: &str) -> serde_json::Value {
@@ -1239,25 +1532,15 @@ mod tests {
 
     const SMALLEST_COMMIT_SIZE_INDEX: usize = 0;
 
-    #[derive(Default)]
-    struct LifecycleProgress(Mutex<Vec<String>>);
-
-    impl ProgressHandler for LifecycleProgress {
-        fn on_progress(&self, event: &ProgressEvent) {
-            let name = match event {
-                ProgressEvent::Upload(UploadEvent::Committing) => "committing",
-                ProgressEvent::Upload(UploadEvent::CommitCompleted { .. }) => "commit_completed",
-                ProgressEvent::Upload(UploadEvent::Complete) => "complete",
-                _ => return,
-            };
-            self.0.lock().unwrap().push(name.to_string());
-        }
-    }
-
     #[tokio::test]
     async fn coordinator_error_still_lands_queued_commit_and_keeps_error_variant() {
-        let (sender, upload, requests, _) =
-            start_tuned_upload(Duration::from_secs(3600), SMALLEST_COMMIT_SIZE_INDEX, 0, upload_params()).await;
+        let (sender, upload, requests, _) = start_tuned_upload(
+            Duration::from_secs(3600),
+            SMALLEST_COMMIT_SIZE_INDEX,
+            HubConfig::default(),
+            upload_params(),
+        )
+        .await;
         // One file past the target so the full batch is queued before the stream error is read.
         for index in 0..=COMMIT_SIZE_SCALE[0] {
             sender.unbounded_send(add_op(index)).unwrap();
@@ -1270,8 +1553,13 @@ mod tests {
 
     #[tokio::test]
     async fn stream_error_right_after_full_batch_still_lands_that_batch() {
-        let (sender, upload, requests, _) =
-            start_tuned_upload(Duration::from_secs(3600), SMALLEST_COMMIT_SIZE_INDEX, 0, upload_params()).await;
+        let (sender, upload, requests, _) = start_tuned_upload(
+            Duration::from_secs(3600),
+            SMALLEST_COMMIT_SIZE_INDEX,
+            HubConfig::default(),
+            upload_params(),
+        )
+        .await;
         for index in 0..COMMIT_SIZE_SCALE[0] {
             sender.unbounded_send(add_op(index)).unwrap();
         }
@@ -1282,20 +1570,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_path_in_stream_fails_the_upload() {
+        let (sender, upload, requests, _) = start_tuned_upload(
+            Duration::from_secs(3600),
+            INITIAL_COMMIT_SIZE_INDEX,
+            HubConfig::default(),
+            upload_params(),
+        )
+        .await;
+        sender
+            .unbounded_send(Ok(UploadOperation::bytes("a/../b", b"x".as_slice())))
+            .unwrap();
+        let result = upload.await.unwrap();
+        assert!(matches!(result, Err(HFError::InvalidParameter(_))), "{result:?}");
+        assert_eq!(commit_count(&requests), 0);
+    }
+
+    #[tokio::test]
     async fn exactly_target_files_emit_committing_once_before_complete() {
         let capture = Arc::new(LifecycleProgress::default());
         let params = UploadOperationsParams {
             progress: Some(Progress::from(capture.clone() as Arc<dyn ProgressHandler>)),
             ..upload_params()
         };
-        let (sender, upload, requests, _) =
-            start_tuned_upload(Duration::from_secs(3600), INITIAL_COMMIT_SIZE_INDEX, 0, params).await;
         let target = COMMIT_SIZE_SCALE[INITIAL_COMMIT_SIZE_INDEX];
-        for index in 0..target {
-            sender.unbounded_send(add_op(index)).unwrap();
-        }
-        drop(sender);
-        upload.await.unwrap().unwrap();
+        let (result, requests, _) =
+            run_upload(file_names(0..target), INITIAL_COMMIT_SIZE_INDEX, HubConfig::default(), params).await;
+        result.unwrap();
         assert_eq!(commit_files(&requests), vec![target]);
         let events = capture.0.lock().unwrap().clone();
         assert_eq!(events, vec!["committing", "commit_completed", "complete"]);
@@ -1303,8 +1604,13 @@ mod tests {
 
     #[tokio::test]
     async fn batch_at_small_target_commits_without_waiting_for_chunk_or_deadline() {
-        let (sender, upload, requests, _) =
-            start_tuned_upload(Duration::from_secs(3600), SMALLEST_COMMIT_SIZE_INDEX, 0, upload_params()).await;
+        let (sender, upload, requests, _) = start_tuned_upload(
+            Duration::from_secs(3600),
+            SMALLEST_COMMIT_SIZE_INDEX,
+            HubConfig::default(),
+            upload_params(),
+        )
+        .await;
         for index in 0..COMMIT_SIZE_SCALE[0] {
             sender.unbounded_send(add_op(index)).unwrap();
         }
@@ -1316,23 +1622,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_commit_is_resplit_at_lowered_target_with_deletes_in_first_piece() {
+    async fn failed_commit_is_resplit_at_lowered_target_with_deletes_in_last_piece() {
+        let hub = HubConfig {
+            rejected_commits: 1,
+            reject_status: "500 Internal Server Error",
+            ..HubConfig::default()
+        };
         let params = UploadOperationsParams {
             delete_patterns: Some(vec!["old.txt".to_string()]),
             ..upload_params()
         };
         let initial_index = 2;
-        let (sender, upload, requests, _) =
-            start_tuned_upload(Duration::from_secs(3600), initial_index, 1, params).await;
         let files = COMMIT_SIZE_SCALE[initial_index];
-        for index in 0..files {
-            sender.unbounded_send(add_op(index)).unwrap();
-        }
-        drop(sender);
-        upload.await.unwrap().unwrap();
+        let (result, requests, _) = run_upload(file_names(0..files), initial_index, hub, params).await;
+        result.unwrap();
         let lowered = COMMIT_SIZE_SCALE[initial_index - 1];
         assert_eq!(commit_files(&requests), vec![lowered, files - lowered]);
-        assert_eq!(commit_deletes(&requests), vec![1, 0]);
+        assert_eq!(commit_deletes(&requests), vec![0, 1]);
+    }
+
+    #[tokio::test]
+    async fn non_retryable_commit_error_is_returned_without_resplitting() {
+        for reject_status in ["403 Forbidden", "409 Conflict", "412 Precondition Failed"] {
+            let hub = HubConfig {
+                rejected_commits: 1,
+                reject_status,
+                ..HubConfig::default()
+            };
+            let initial_index = 2;
+            let (result, requests, _) =
+                run_upload(file_names(0..COMMIT_SIZE_SCALE[initial_index]), initial_index, hub, upload_params()).await;
+            assert!(result.is_err(), "{reject_status}");
+            assert_eq!(commit_count(&requests), 1, "{reject_status}");
+        }
     }
 
     #[tokio::test]
@@ -1343,7 +1665,8 @@ mod tests {
             ..upload_params()
         };
         let (sender, upload, requests, commit_bodies) =
-            start_tuned_upload(Duration::from_secs(3600), SMALLEST_COMMIT_SIZE_INDEX, 0, params).await;
+            start_tuned_upload(Duration::from_secs(3600), SMALLEST_COMMIT_SIZE_INDEX, HubConfig::default(), params)
+                .await;
         for index in 0..COMMIT_SIZE_SCALE[0] {
             sender.unbounded_send(add_op(index)).unwrap();
         }
@@ -1365,11 +1688,147 @@ mod tests {
             delete_patterns: Some(vec!["*.txt".to_string()]),
             ..upload_params()
         };
-        let (sender, upload, requests, _) =
-            start_tuned_upload(Duration::from_secs(3600), INITIAL_COMMIT_SIZE_INDEX, 0, params).await;
-        drop(sender);
-        upload.await.unwrap().unwrap();
+        let (result, requests, _) =
+            run_upload(Vec::new(), INITIAL_COMMIT_SIZE_INDEX, HubConfig::default(), params).await;
+        result.unwrap();
         assert_eq!(commit_files(&requests), vec![0]);
         assert_eq!(commit_deletes(&requests), vec![1]);
+    }
+
+    #[tokio::test]
+    async fn deletes_land_in_final_commit_only_and_skip_reuploaded_paths() {
+        let hub = HubConfig {
+            tree: vec![".gitattributes", "old.txt", "f3.txt", "f25.txt"],
+            ..HubConfig::default()
+        };
+        let params = UploadOperationsParams {
+            parent_commit: Some("sha0".to_string()),
+            delete_patterns: Some(vec!["*".to_string()]),
+            ..upload_params()
+        };
+        let files = COMMIT_SIZE_SCALE[0] + 10;
+        let (result, requests, commit_bodies) =
+            run_upload(file_names(0..files), SMALLEST_COMMIT_SIZE_INDEX, hub, params).await;
+        result.unwrap();
+        assert_eq!(commit_files(&requests), vec![COMMIT_SIZE_SCALE[0], 10]);
+        let bodies = commit_bodies.lock().unwrap().clone();
+        assert!(entry_paths(&bodies[0], "deletedFile").is_empty());
+        assert_eq!(entry_paths(&bodies[1], "deletedFile"), ["old.txt"]);
+        assert_eq!(commit_header(&bodies[0])["parentCommit"], "sha0");
+    }
+
+    #[tokio::test]
+    async fn gitattributes_is_never_deleted() {
+        let hub = HubConfig {
+            tree: vec![".gitattributes", "old.txt", "sub/.gitattributes"],
+            ..HubConfig::default()
+        };
+        let params = UploadOperationsParams {
+            delete_patterns: Some(vec!["*".to_string()]),
+            ..upload_params()
+        };
+        let (result, _, commit_bodies) = run_upload(Vec::new(), INITIAL_COMMIT_SIZE_INDEX, hub, params).await;
+        result.unwrap();
+        let bodies = commit_bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(entry_paths(&bodies[0], "deletedFile"), ["old.txt", "sub/.gitattributes"]);
+    }
+
+    #[tokio::test]
+    async fn delete_patterns_match_relative_to_delete_root() {
+        let hub = HubConfig {
+            tree: vec![
+                "a.bin",
+                "sub/a.bin",
+                "sub/x/b.bin",
+                "sub/keep.txt",
+                "subdir/c.bin",
+                "sub/logs/l.txt",
+            ],
+            ..HubConfig::default()
+        };
+        let params = UploadOperationsParams {
+            delete_patterns: Some(vec!["*.bin".to_string(), "logs/".to_string()]),
+            delete_root: "sub/".to_string(),
+            ..upload_params()
+        };
+        let (result, _, commit_bodies) = run_upload(Vec::new(), INITIAL_COMMIT_SIZE_INDEX, hub, params).await;
+        result.unwrap();
+        let bodies = commit_bodies.lock().unwrap().clone();
+        assert_eq!(entry_paths(&bodies[0], "deletedFile"), ["sub/a.bin", "sub/logs/l.txt", "sub/x/b.bin"]);
+    }
+
+    #[tokio::test]
+    async fn failure_before_final_commit_deletes_nothing() {
+        let params = UploadOperationsParams {
+            delete_patterns: Some(vec!["*".to_string()]),
+            ..upload_params()
+        };
+        let (sender, upload, requests, commit_bodies) =
+            start_tuned_upload(Duration::from_secs(3600), SMALLEST_COMMIT_SIZE_INDEX, HubConfig::default(), params)
+                .await;
+        for index in 0..=COMMIT_SIZE_SCALE[0] {
+            sender.unbounded_send(add_op(index)).unwrap();
+        }
+        sender.unbounded_send(Err(HFError::Other("stream broke".to_string()))).unwrap();
+        assert!(upload.await.unwrap().is_err());
+        assert_eq!(commit_files(&requests), vec![COMMIT_SIZE_SCALE[0]]);
+        let bodies = commit_bodies.lock().unwrap().clone();
+        assert!(bodies.iter().all(|body| entry_paths(body, "deletedFile").is_empty()));
+    }
+
+    #[tokio::test]
+    async fn unchanged_and_ignored_files_are_not_committed() {
+        let remote_x = super::super::git_blob_sha1(&AddSource::bytes(b"x".as_slice()), 1)
+            .await
+            .unwrap();
+        let hub = HubConfig {
+            remote_oids: HashMap::from([("f0.txt".to_string(), remote_x), ("f1.txt".to_string(), "0".repeat(40))]),
+            ignored: vec!["f2.txt"],
+            ..HubConfig::default()
+        };
+        let (result, _, commit_bodies) =
+            run_upload(file_names(0..4), INITIAL_COMMIT_SIZE_INDEX, hub, upload_params()).await;
+        result.unwrap();
+        let bodies = commit_bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(entry_paths(&bodies[0], "file"), ["f1.txt", "f3.txt"]);
+    }
+
+    #[tokio::test]
+    async fn fully_unchanged_upload_makes_no_commit_and_opens_no_pr() {
+        let remote_x = super::super::git_blob_sha1(&AddSource::bytes(b"x".as_slice()), 1)
+            .await
+            .unwrap();
+        let hub = HubConfig {
+            remote_oids: file_names(0..30).into_iter().map(|path| (path, remote_x.clone())).collect(),
+            ..HubConfig::default()
+        };
+        let params = UploadOperationsParams {
+            create_pr: true,
+            ..upload_params()
+        };
+        let (result, requests, _) = run_upload(file_names(0..30), SMALLEST_COMMIT_SIZE_INDEX, hub, params).await;
+        let info = result.unwrap();
+        assert_eq!(info.commit_oid.as_deref(), Some("head0"));
+        assert_eq!(info.pr_num, None);
+        assert_eq!(commit_count(&requests), 0);
+        assert!(!sent_any(&requests, "/discussions"), "{requests:?}");
+    }
+
+    #[tokio::test]
+    async fn empty_upload_returns_head_without_commit_or_pr() {
+        let params = UploadOperationsParams {
+            create_pr: true,
+            ..upload_params()
+        };
+        let (result, requests, _) =
+            run_upload(Vec::new(), INITIAL_COMMIT_SIZE_INDEX, HubConfig::default(), params).await;
+        let info = result.unwrap();
+        assert_eq!(info.commit_oid.as_deref(), Some("head0"));
+        assert_eq!(info.pr_num, None);
+        assert_eq!(commit_count(&requests), 0);
+        assert!(!sent_any(&requests, "/discussions"), "{requests:?}");
+        assert!(sent_any(&requests, "/commits/main"), "{requests:?}");
     }
 }

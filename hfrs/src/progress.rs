@@ -36,6 +36,9 @@ struct ProgressState {
     spinner: Option<ProgressBar>,
     upload_bars_active: bool,
     upload_total_files: usize,
+    /// Line for the first landed commit, held back until a second commit shows the upload is
+    /// multi-commit; single-commit uploads print no per-commit lines.
+    first_commit_line: Option<String>,
 }
 
 fn bytes_style() -> ProgressStyle {
@@ -116,6 +119,7 @@ impl CliProgressHandler {
                 spinner: None,
                 upload_bars_active: false,
                 upload_total_files: 0,
+                first_commit_line: None,
             }),
         }
     }
@@ -241,6 +245,7 @@ impl CliProgressHandler {
                 total_bytes: _,
             } => {
                 state.upload_total_files = *total_files;
+                state.first_commit_line = None;
                 if let Some(spinner) = state.spinner.take() {
                     spinner.finish_and_clear();
                     self.multi.remove(&spinner);
@@ -318,9 +323,18 @@ impl CliProgressHandler {
                 commit_oid,
             } => {
                 let short_oid = commit_oid.as_deref().map(|oid| &oid[..oid.len().min(7)]).unwrap_or("?");
-                let _ = self
-                    .multi
-                    .println(format!("  committed batch {} ({short_oid})", commit_index + 1));
+                let line = format!("  committed batch {} ({short_oid})", commit_index + 1);
+                if *commit_index == 0 {
+                    state.first_commit_line = Some(line);
+                } else {
+                    if let Some(first) = state.first_commit_line.take() {
+                        let _ = self.multi.println(first);
+                    }
+                    let _ = self.multi.println(line);
+                }
+            },
+            UploadEvent::PullRequestOpened { pr_num, pr_url } => {
+                let _ = self.multi.println(format!("  opened pull request #{pr_num}: {pr_url}"));
             },
             UploadEvent::Committing => {
                 self.cleanup_upload_bars(&mut state);
@@ -335,12 +349,14 @@ impl CliProgressHandler {
                 state.spinner = Some(bar);
             },
             UploadEvent::Complete => {
+                state.first_commit_line = None;
                 self.cleanup_upload_bars(&mut state);
                 if let Some(spinner) = state.spinner.take() {
                     spinner.finish_and_clear();
                     self.multi.remove(&spinner);
                 }
             },
+            _ => {},
         }
     }
 

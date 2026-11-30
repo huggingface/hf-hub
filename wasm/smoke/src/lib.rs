@@ -263,6 +263,9 @@ fn event_to_js(event: &ProgressEvent) -> JsValue {
         ProgressEvent::Upload(UploadEvent::Complete) => {
             set_kind(&obj, "upload.complete");
         },
+        ProgressEvent::Upload(_) => {
+            set_kind(&obj, "upload.other");
+        },
     }
     obj.into()
 }

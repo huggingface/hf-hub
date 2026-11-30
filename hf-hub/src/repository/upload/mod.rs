@@ -7,31 +7,36 @@
 //! - [`HFRepository::upload_file`] — upload one file (bytes or local path) as a single-add commit.
 //! - [`HFRepository::upload_operations`] — upload a stream of add operations, split across several commits as needed.
 //! - [`HFRepository::upload_folder`] — recursively upload a local folder, with allow/ignore globs matched against
-//!   `folder_path`-relative paths and a `delete_patterns` glob matched against repo-root paths. Large folders are split
-//!   across several commits.
+//!   `folder_path`-relative paths and `delete_patterns` globs matched against remote paths relative to `path_in_repo`.
+//!   Large folders are split across several commits.
 //! - [`HFRepository::delete_file`] / [`HFRepository::delete_folder`] — single-delete and recursive-delete commits.
 //!
 //! See each builder's docs for the exact path / glob format rules.
 
 #[cfg(not(target_family = "wasm"))]
-pub mod pipeline;
+mod pipeline;
+#[cfg(not(target_family = "wasm"))]
+mod walk;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 #[cfg(not(target_family = "wasm"))]
 use std::io::Read;
 #[cfg(not(target_family = "wasm"))]
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use base64::Engine;
 use bon::bon;
+#[cfg(not(target_family = "wasm"))]
+use futures::Stream;
 use futures::stream::StreamExt;
+#[cfg(not(target_family = "wasm"))]
+use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
 #[cfg(not(target_family = "wasm"))]
-use super::CommitOperationStream;
-#[cfg(not(target_family = "wasm"))]
-use super::files::matches_any_glob;
+use super::UploadOperation;
 use super::{AddSource, CommitInfo, CommitOperation, HFRepository, RepoTreeEntry, RepoType};
 use crate::client::encode_ref;
 #[cfg(not(target_family = "wasm"))]
@@ -42,8 +47,8 @@ use crate::{constants, retry};
 
 /// Internal options struct for [`HFRepository::create_commit`]. Built by the bon-generated
 /// `create_commit()` builder.
-struct CreateCommitParams {
-    operations: Vec<CommitOperation>,
+struct CreateCommitParams<'a> {
+    operations: Cow<'a, [CommitOperation]>,
     commit_message: String,
     commit_description: Option<String>,
     revision: Option<String>,
@@ -52,7 +57,7 @@ struct CreateCommitParams {
     progress: Option<Progress>,
     /// `path_in_repo` -> `(sha256_oid, size)` of adds already uploaded via xet. When set, the preupload
     /// step is skipped and every other add is inlined.
-    pre_uploaded_lfs: Option<HashMap<String, (String, u64)>>,
+    pre_uploaded_lfs: Option<&'a HashMap<String, (String, u64)>>,
 }
 
 /// Internal options struct for [`HFRepository::upload_file`].
@@ -76,6 +81,8 @@ struct UploadOperationsParams {
     create_pr: bool,
     parent_commit: Option<String>,
     delete_patterns: Option<Vec<String>>,
+    /// Repository prefix (empty, or ending in `/`) that `delete_patterns` are matched relative to.
+    delete_root: String,
     progress: Option<Progress>,
 }
 
@@ -96,7 +103,7 @@ struct DeleteFolderParams {
 }
 
 impl<T: RepoType> HFRepository<T> {
-    async fn create_commit_impl(&self, mut params: CreateCommitParams) -> HFResult<CommitInfo> {
+    async fn create_commit_impl(&self, params: CreateCommitParams<'_>) -> HFResult<CommitInfo> {
         let revision = params.revision.as_deref().unwrap_or(constants::DEFAULT_REVISION);
         let url = format!(
             "{}/commit/{}",
@@ -104,16 +111,13 @@ impl<T: RepoType> HFRepository<T> {
             encode_ref(revision)
         );
 
-        let add_ops_count = params
-            .operations
-            .iter()
-            .filter(|op| matches!(op, CommitOperation::Add { .. }))
-            .count();
-        let total_bytes: u64 = {
-            let mut total = 0u64;
-            for op in &params.operations {
+        if params.progress.is_some() {
+            let mut add_ops_count = 0;
+            let mut total_bytes = 0u64;
+            for op in params.operations.iter() {
                 if let CommitOperation::Add { source, .. } = op {
-                    total += match source {
+                    add_ops_count += 1;
+                    total_bytes += match source {
                         AddSource::Bytes(b) => b.len() as u64,
                         AddSource::Stream(s) => s.size(),
                         #[cfg(not(target_family = "wasm"))]
@@ -121,20 +125,22 @@ impl<T: RepoType> HFRepository<T> {
                     };
                 }
             }
-            total
-        };
-
-        params.progress.emit(UploadEvent::Start {
-            total_files: add_ops_count,
-            total_bytes,
-        });
+            params.progress.emit(UploadEvent::Start {
+                total_files: add_ops_count,
+                total_bytes,
+            });
+        }
 
         // Determine which files should be uploaded via xet (LFS) vs. inline
         // (regular). Files uploaded via xet are referenced by their SHA256 OID
         // in the commit NDJSON.
-        let lfs_uploaded: HashMap<String, (String, u64)> = match params.pre_uploaded_lfs.take() {
+        let preuploaded;
+        let lfs_uploaded: &HashMap<String, (String, u64)> = match params.pre_uploaded_lfs {
             Some(pre_uploaded) => pre_uploaded,
-            None => self.preupload_and_upload_lfs_files(&params, revision).await?,
+            None => {
+                preuploaded = self.preupload_and_upload_lfs_files(&params, revision).await?;
+                &preuploaded
+            },
         };
 
         let mut ndjson_lines: Vec<Vec<u8>> = Vec::new();
@@ -149,7 +155,7 @@ impl<T: RepoType> HFRepository<T> {
         let header_line = serde_json::json!({"key": "header", "value": header_value});
         ndjson_lines.push(serde_json::to_vec(&header_line)?);
 
-        for op in &params.operations {
+        for op in params.operations.iter() {
             let line = match op {
                 CommitOperation::Add { path_in_repo, source } => {
                     if let Some((oid, size)) = lfs_uploaded.get(path_in_repo) {
@@ -255,7 +261,8 @@ impl<T: RepoType> HFRepository<T> {
             operations: vec![CommitOperation::Add {
                 path_in_repo: params.path_in_repo.clone(),
                 source: params.source.clone(),
-            }],
+            }]
+            .into(),
             commit_message,
             commit_description: params.commit_description.clone(),
             revision: params.revision.clone(),
@@ -274,7 +281,7 @@ impl<T: RepoType> HFRepository<T> {
             .unwrap_or_else(|| format!("Delete {}", params.path_in_repo));
 
         self.create_commit_impl(CreateCommitParams {
-            operations: vec![CommitOperation::delete(params.path_in_repo.clone())],
+            operations: vec![CommitOperation::delete(params.path_in_repo.clone())].into(),
             commit_message,
             commit_description: None,
             revision: params.revision.clone(),
@@ -314,7 +321,7 @@ impl<T: RepoType> HFRepository<T> {
             .unwrap_or_else(|| format!("Delete {}", params.path_in_repo));
 
         self.create_commit_impl(CreateCommitParams {
-            operations,
+            operations: operations.into(),
             commit_message,
             commit_description: None,
             revision: Some(revision.to_string()),
@@ -334,7 +341,7 @@ impl<T: RepoType> HFRepository<T> {
     /// uploaded via xet and should be referenced as lfsFile in the commit.
     async fn preupload_and_upload_lfs_files(
         &self,
-        params: &CreateCommitParams,
+        params: &CreateCommitParams<'_>,
         revision: &str,
     ) -> HFResult<HashMap<String, (String, u64)>> {
         let add_ops: Vec<(&String, &AddSource)> = params
@@ -360,7 +367,7 @@ impl<T: RepoType> HFRepository<T> {
 
         // Step 2: Call preupload endpoint to classify files as "lfs" or "regular"
         tracing::info!("calling preupload endpoint to classify {} files", file_infos.len());
-        let upload_modes = self
+        let preupload_files = self
             .fetch_upload_modes(
                 &self.repo_path(),
                 self.repo_type.plural(),
@@ -372,13 +379,17 @@ impl<T: RepoType> HFRepository<T> {
                 params.create_pr,
             )
             .await?;
-        tracing::info!(?upload_modes, "preupload classification complete");
+        tracing::info!(?preupload_files, "preupload classification complete");
+        let upload_modes: HashMap<&str, &str> = preupload_files
+            .iter()
+            .map(|file| (file.path.as_str(), file.upload_mode.as_str()))
+            .collect();
 
         // Step 3: Identify LFS files (empty files are always regular)
         let lfs_files: Vec<&(String, u64, Vec<u8>, String, &AddSource)> = file_infos
             .iter()
             .filter(|(path, size, _, _, _)| {
-                *size > 0 && upload_modes.get(path.as_str()).map(|m| m == "lfs").unwrap_or(false)
+                *size > 0 && upload_modes.get(path.as_str()).is_some_and(|mode| *mode == "lfs")
             })
             .collect();
 
@@ -395,8 +406,8 @@ impl<T: RepoType> HFRepository<T> {
         self.upload_lfs_files_via_xet(params, revision, &lfs_files).await
     }
 
-    /// Call the Hub preupload endpoint to determine the upload mode per file.
-    /// Returns a map of path -> upload mode ("lfs" or "regular").
+    /// Call the Hub preupload endpoint to classify each file: its upload mode ("lfs" or
+    /// "regular"), its current remote oid, and whether the Hub would ignore it.
     async fn fetch_upload_modes(
         &self,
         repo_id: &str,
@@ -404,7 +415,7 @@ impl<T: RepoType> HFRepository<T> {
         revision: &str,
         files: &[(&str, u64, &[u8])],
         create_pr: bool,
-    ) -> HFResult<HashMap<String, String>> {
+    ) -> HFResult<Vec<PreuploadFileInfo>> {
         let url = format!("{}/preupload/{}", self.hf_client.api_url(api_segment, repo_id), encode_ref(revision));
 
         let files_payload: Vec<serde_json::Value> = files
@@ -436,14 +447,13 @@ impl<T: RepoType> HFRepository<T> {
             .await?;
 
         let preupload: PreuploadResponse = response.json().await?;
-
-        Ok(preupload.files.into_iter().map(|f| (f.path, f.upload_mode)).collect())
+        Ok(preupload.files)
     }
 
     /// Compute SHA256, negotiate LFS batch transfer, and upload via xet.
     async fn upload_lfs_files_via_xet(
         &self,
-        params: &CreateCommitParams,
+        params: &CreateCommitParams<'_>,
         revision: &str,
         lfs_files: &[&(String, u64, Vec<u8>, String, &AddSource)],
     ) -> HFResult<HashMap<String, (String, u64)>> {
@@ -558,6 +568,12 @@ impl<T: RepoType> HFRepository<T> {
 struct PreuploadFileInfo {
     path: String,
     upload_mode: String,
+    /// Current remote oid: the sha256 for LFS files, the git blob sha1 otherwise. Absent for new files.
+    #[serde(default)]
+    oid: Option<String>,
+    /// Whether the Hub ignores this path (e.g., `.gitignore` rules), in which case it is not committed.
+    #[serde(default)]
+    should_ignore: bool,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -631,64 +647,54 @@ async fn prepare_source(source: &AddSource) -> HFResult<(u64, Vec<u8>, String)> 
     }
 }
 
-/// Recursively collect files from a directory into CommitOperation::Add entries.
-/// Respects allow_patterns and ignore_patterns (glob-style).
+/// Git blob SHA-1 of a source (`sha1("blob {size}\0" + content)`), the oid the Hub reports for regular files.
 #[cfg(not(target_family = "wasm"))]
-fn collect_files_recursive(
-    root: &Path,
-    current: &Path,
-    base_repo_path: &str,
-    allow_patterns: &Option<Vec<String>>,
-    ignore_patterns: &Option<Vec<String>>,
-    operations: &mut Vec<CommitOperation>,
-) -> HFResult<()> {
-    for entry in std::fs::read_dir(current)? {
-        let entry = entry?;
-        let path = entry.path();
-        let metadata = entry.metadata()?;
-
-        if metadata.is_dir() {
-            collect_files_recursive(root, &path, base_repo_path, allow_patterns, ignore_patterns, operations)?;
-        } else if metadata.is_file() {
-            let relative = path.strip_prefix(root).map_err(|e| {
-                HFError::InvalidParameter(format!("path {} is not under {}: {e}", path.display(), root.display()))
-            })?;
-            let relative_str: String = relative
-                .components()
-                .filter_map(|c| match c {
-                    std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("/");
-
-            if let Some(allow) = allow_patterns
-                && !matches_any_glob(allow, &relative_str)
-            {
-                continue;
+async fn git_blob_sha1(source: &AddSource, size: u64) -> HFResult<String> {
+    let mut hasher = Sha1::new();
+    hasher.update(format!("blob {size}\0").as_bytes());
+    match source {
+        AddSource::Bytes(bytes) => hasher.update(bytes),
+        AddSource::Stream(s) => {
+            let mut stream = s.open();
+            while let Some(chunk) = stream.next().await {
+                hasher.update(&chunk?);
             }
-            if let Some(ignore) = ignore_patterns
-                && matches_any_glob(ignore, &relative_str)
-            {
-                continue;
-            }
-
-            let repo_path = if base_repo_path.is_empty() {
-                relative_str
-            } else {
-                format!("{}/{}", base_repo_path.trim_end_matches('/'), relative_str)
-            };
-
-            operations.push(CommitOperation::add_file(repo_path, path));
-        }
+        },
+        AddSource::File(path) => {
+            let path = path.clone();
+            hasher = tokio::task::spawn_blocking(move || -> HFResult<Sha1> {
+                let mut file = std::fs::File::open(&path)?;
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    let n = file.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&buf[..n]);
+                }
+                Ok(hasher)
+            })
+            .await
+            .map_err(|e| HFError::Other(format!("git blob hash task failed: {e}")))??;
+        },
     }
-
-    Ok(())
+    Ok(hex_encode(&hasher.finalize()))
 }
 
 #[cfg(test)]
 mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn git_blob_sha1_matches_git_hash_object() {
+        for (content, expected) in [
+            (b"x".as_slice(), "c1b0730e0133447badcfd47fd144e254807b06e1"),
+            (b"".as_slice(), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"),
+        ] {
+            let source = super::AddSource::bytes(content);
+            assert_eq!(super::git_blob_sha1(&source, content.len() as u64).await.unwrap(), expected);
+        }
+    }
 
     #[tokio::test]
     async fn create_pr_calls_preupload_url() {
@@ -766,7 +772,7 @@ impl<T: RepoType> HFRepository<T> {
         progress: Option<Progress>,
     ) -> HFResult<CommitInfo> {
         Box::pin(self.create_commit_impl(CreateCommitParams {
-            operations,
+            operations: operations.into(),
             commit_message,
             commit_description,
             revision,
@@ -830,7 +836,7 @@ impl<T: RepoType> HFRepository<T> {
         .await
     }
 
-    /// Upload a stream of add operations to a repository, split across as many commits as needed.
+    /// Upload a stream of files to a repository, split across as many commits as needed.
     ///
     /// Operations are pulled from `operations` incrementally, so the full set never has to be known
     /// (or held in memory) upfront. They are classified in chunks and grouped into sequential commits whose
@@ -840,27 +846,29 @@ impl<T: RepoType> HFRepository<T> {
     /// consumed, [`UploadEvent::Start`] reports zero and `total_bytes` in [`UploadEvent::Progress`] grows
     /// as operations are read.
     ///
-    /// The stream must yield only [`CommitOperation::Add`] entries; a delete fails with
-    /// [`crate::HFError::InvalidParameter`]. Use `delete_patterns` to delete remote files, which happens in the
-    /// first commit. See [`HFRepository::upload_folder`] for `create_pr` and resume semantics, which are
-    /// identical.
+    /// Each `path_in_repo` may start with `/` or `./` (stripped); a path containing a `.` or `..`
+    /// segment or inside a `.git` folder fails with [`crate::HFError::InvalidParameter`] when it is read
+    /// from the stream. Files whose content already matches the remote, or that the Hub reports as
+    /// ignored, are skipped. `delete_patterns` are matched against full repository paths; see
+    /// [`HFRepository::upload_folder`] for when deletes are committed and for `create_pr` and resume
+    /// semantics, which are identical.
     ///
     /// # Parameters
     ///
-    /// - `operations` (required): stream of add operations.
+    /// - `operations` (required): stream of files to upload.
     /// - `revision`: branch to upload to. Defaults to the main branch.
     /// - `commit_message`, `commit_description`: commit metadata.
     /// - `create_pr` (default `false`): open a pull request and commit every batch to it. Cannot be combined with a
     ///   non-default `revision`.
     /// - `parent_commit`: expected parent commit SHA, checked on the first commit only.
-    /// - `delete_patterns`: globs of remote files (full repository paths) to delete in the first commit.
+    /// - `delete_patterns`: globs of remote files (full repository paths) to delete in the final commit.
     /// - `progress`: optional progress handler.
     #[cfg(not(target_family = "wasm"))]
     #[builder(finish_fn = send)]
-    pub async fn upload_operations(
+    pub async fn upload_operations<S>(
         &self,
-        /// Stream of add operations.
-        operations: CommitOperationStream,
+        /// Stream of files to upload.
+        operations: S,
         /// Branch to upload to. Defaults to the main branch.
         #[builder(into)]
         revision: Option<String>,
@@ -876,14 +884,17 @@ impl<T: RepoType> HFRepository<T> {
         /// Expected parent commit SHA, checked on the first commit only.
         #[builder(into)]
         parent_commit: Option<String>,
-        /// Globs of remote files (full repository paths) to delete in the first commit.
+        /// Globs of remote files (full repository paths) to delete in the final commit.
         delete_patterns: Option<Vec<String>>,
         /// Progress handler.
         #[builder(into)]
         progress: Option<Progress>,
-    ) -> HFResult<CommitInfo> {
+    ) -> HFResult<CommitInfo>
+    where
+        S: Stream<Item = HFResult<UploadOperation>> + Send + 'static,
+    {
         Box::pin(self.upload_operations_pipeline(
-            operations,
+            Box::pin(operations),
             UploadOperationsParams {
                 revision,
                 commit_message,
@@ -891,6 +902,7 @@ impl<T: RepoType> HFRepository<T> {
                 create_pr,
                 parent_commit,
                 delete_patterns,
+                delete_root: String::new(),
                 progress,
             },
         ))
@@ -903,32 +915,45 @@ impl<T: RepoType> HFRepository<T> {
     /// [`HFRepository::upload_operations`]. A small folder lands as a single commit; a large one is split across
     /// several sequential commits whose size adapts to how fast the Hub accepts them (mirroring `huggingface_hub`),
     /// with LFS content for the next commit uploading while the current one is created. Each commit reports
-    /// [`UploadEvent::CommitCompleted`], and the returned [`CommitInfo`] describes the last one. When
-    /// `delete_patterns` is set, matching remote files are deleted in the first commit.
+    /// [`UploadEvent::CommitCompleted`], and the returned [`CommitInfo`] describes the last one.
     ///
     /// Later commits are titled `"{commit_message} (part N)"`. `parent_commit`, if set, only guards the
-    /// first commit. When nothing is uploaded or deleted, no commit is made and the returned
-    /// [`CommitInfo`] describes the revision's current head.
+    /// first commit. Files whose content already matches the remote, or that the Hub reports as ignored,
+    /// are skipped; a batch left empty makes no commit. When nothing is uploaded or deleted, no commit is
+    /// made (and no pull request opened) and the returned [`CommitInfo`] describes the revision's current head.
+    ///
+    /// Deletes requested through `delete_patterns` are committed with the final batch (or alone, when
+    /// nothing else changed), never with an earlier one, and skip every path uploaded by this call and
+    /// the root `.gitattributes`. If the upload fails before its final commit, nothing is deleted.
+    /// **Breaking change:** `delete_patterns` used to be matched against repo-root paths and deleted in
+    /// the first commit; they now follow `huggingface_hub` and only match files under `path_in_repo`.
     ///
     /// With `create_pr`, a pull request against the default branch is opened right before the first
-    /// commit (none is opened when there is nothing to commit) and every commit is pushed to its
-    /// `refs/pr/N` ref; the returned [`CommitInfo`] carries `pr_url` and `pr_num`. Combining
-    /// `create_pr` with a non-default `revision` fails with [`crate::HFError::InvalidParameter`].
+    /// commit and every commit is pushed to its `refs/pr/N` ref; [`UploadEvent::PullRequestOpened`]
+    /// reports it as soon as it exists and the returned [`CommitInfo`] carries `pr_url` and `pr_num`.
+    /// Combining `create_pr` with a non-default `revision` fails with [`crate::HFError::InvalidParameter`].
     ///
     /// The upload is not atomic: if it fails midway, commits that already landed stay on the
     /// target ref and the original error is returned. Re-running with the same arguments resumes
-    /// cheaply: already-committed files produce no changes and previously uploaded xet data is
+    /// cheaply: already-committed files are skipped as unchanged and previously uploaded xet data is
     /// deduplicated. When a pull request was opened, a warning logs how to resume into it: re-run
     /// with `revision = "refs/pr/N"` and without `create_pr` (re-running with `create_pr = true`
     /// opens a new pull request).
     ///
     /// All pattern arguments use [`globset`](https://docs.rs/globset) syntax (`*`, `?`, `**`,
-    /// character classes, etc.). Path strings are forward-slash-joined regardless of platform.
+    /// character classes, etc.), where `*` also matches `/` and a trailing `/` (e.g., `logs/`) matches
+    /// everything below that directory. Backslashes in patterns are treated as path separators. Path
+    /// strings are forward-slash-joined regardless of platform. An invalid pattern fails with
+    /// [`crate::HFError::InvalidParameter`] before any request is made.
+    ///
+    /// `.git` and `.cache/huggingface` folders are always skipped. Symlinks to files are uploaded
+    /// with the target's content; symlinks to directories are not followed.
     ///
     /// # Parameters
     ///
-    /// - `folder_path` (required): local folder path to upload.
-    /// - `path_in_repo`: destination directory within the repository (default: repo root).
+    /// - `folder_path` (required): local folder path to upload. Must be a directory.
+    /// - `path_in_repo`: destination directory within the repository (default: repo root). Leading and trailing `/` are
+    ///   ignored.
     /// - `revision`: branch to upload to. Defaults to the main branch.
     /// - `commit_message`, `commit_description`: commit metadata.
     /// - `create_pr` (default `false`): open a pull request and commit every batch to it. Cannot be combined with a
@@ -939,18 +964,18 @@ impl<T: RepoType> HFRepository<T> {
     ///   `path_in_repo`). When set, only files matching at least one pattern are uploaded.
     /// - `ignore_patterns`: globs of local files to skip. Matched against the same `folder_path`-relative paths as
     ///   `allow_patterns`.
-    /// - `delete_patterns`: globs of *remote* files to delete in the first commit. Matched against each existing file's
-    ///   full repository path (relative to repo root, **not** relative to `path_in_repo`) — e.g., `old/*.bin` to remove
-    ///   every `.bin` directly under `old/` at the repo root.
+    /// - `delete_patterns`: globs of *remote* files to delete in the final commit. Only files under `path_in_repo` are
+    ///   candidates, and each is matched by its path relative to `path_in_repo` — e.g., with `path_in_repo =
+    ///   "checkpoints"`, `*.bin` removes every remote `.bin` file under `checkpoints/`.
     /// - `progress`: optional progress handler.
     #[cfg(not(target_family = "wasm"))]
     #[builder(finish_fn = send, derive(Debug, Clone))]
     pub async fn upload_folder(
         &self,
-        /// Local folder path to upload.
+        /// Local folder path to upload. Must be a directory.
         #[builder(into)]
         folder_path: PathBuf,
-        /// Destination directory within the repository (default: repo root).
+        /// Destination directory within the repository (default: repo root). Leading and trailing `/` are ignored.
         #[builder(into)]
         path_in_repo: Option<String>,
         /// Branch to upload to. Defaults to the main branch.
@@ -975,28 +1000,20 @@ impl<T: RepoType> HFRepository<T> {
         /// Globs of local files to skip. Matched against the same `folder_path`-relative paths as
         /// `allow_patterns`.
         ignore_patterns: Option<Vec<String>>,
-        /// Globs of *remote* files to delete in the first commit. Matched against each existing file's
-        /// full repository path (relative to repo root, **not** relative to `path_in_repo`) — e.g., `old/*.bin` to
-        /// remove every `.bin` directly under `old/` at the repo root.
+        /// Globs of *remote* files to delete in the final commit. Only files under `path_in_repo` are
+        /// candidates, and each is matched by its path relative to `path_in_repo`.
         delete_patterns: Option<Vec<String>>,
         /// Progress handler.
         #[builder(into)]
         progress: Option<Progress>,
     ) -> HFResult<CommitInfo> {
-        let walk_root = folder_path.clone();
-        let base_repo_path = path_in_repo.clone().unwrap_or_default();
-        let walk_allow = allow_patterns.clone();
-        let walk_ignore = ignore_patterns.clone();
-        let add_operations = tokio::task::spawn_blocking(move || -> HFResult<Vec<CommitOperation>> {
+        let filter = walk::PathFilter::new(allow_patterns.as_deref(), ignore_patterns.as_deref())?;
+        let repo_prefix = walk::repo_prefix(path_in_repo.as_deref());
+        let walk_prefix = repo_prefix.clone();
+        let add_operations = tokio::task::spawn_blocking(move || -> HFResult<Vec<UploadOperation>> {
+            walk::ensure_directory(&folder_path)?;
             let mut operations = Vec::new();
-            collect_files_recursive(
-                &walk_root,
-                &walk_root,
-                &base_repo_path,
-                &walk_allow,
-                &walk_ignore,
-                &mut operations,
-            )?;
+            walk::collect_files_recursive(&folder_path, "", &walk_prefix, &filter, &mut operations)?;
             Ok(operations)
         })
         .await
@@ -1010,6 +1027,7 @@ impl<T: RepoType> HFRepository<T> {
                 create_pr,
                 parent_commit,
                 delete_patterns,
+                delete_root: repo_prefix,
                 progress,
             },
         ))
@@ -1148,12 +1166,12 @@ impl<T: RepoType> crate::blocking::HFRepositorySync<T> {
         )
     }
 
-    /// Blocking counterpart of [`HFRepository::upload_operations`]. Takes the add operations as a
+    /// Blocking counterpart of [`HFRepository::upload_operations`]. Takes the operations as a
     /// `Vec`; see the async method for parameters and behavior.
-    #[builder(finish_fn = send)]
+    #[builder(finish_fn = send, derive(Debug, Clone))]
     pub fn upload_operations(
         &self,
-        operations: Vec<CommitOperation>,
+        operations: Vec<UploadOperation>,
         #[builder(into)] revision: Option<String>,
         #[builder(into)] commit_message: Option<String>,
         #[builder(into)] commit_description: Option<String>,
@@ -1165,7 +1183,7 @@ impl<T: RepoType> crate::blocking::HFRepositorySync<T> {
         self.runtime.block_on(
             self.inner
                 .upload_operations()
-                .operations(Box::pin(futures::stream::iter(operations.into_iter().map(Ok))))
+                .operations(futures::stream::iter(operations.into_iter().map(Ok)))
                 .maybe_revision(revision)
                 .maybe_commit_message(commit_message)
                 .maybe_commit_description(commit_description)

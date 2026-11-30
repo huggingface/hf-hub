@@ -1002,13 +1002,13 @@ async fn test_upload_operations_multi_commit() {
 
     // The initial batch holds 250 files, so 300 operations force at least two commits.
     let operations = futures::stream::iter(
-        (0..300).map(|i| Ok(CommitOperation::add_bytes(format!("f{i}.txt"), format!("content {i}").into_bytes()))),
+        (0..300).map(|i| Ok(UploadOperation::bytes(format!("f{i}.txt"), format!("content {i}").into_bytes()))),
     );
 
     let commits_before = count_commits(&test_repo, "main").await;
     let commit = test_repo
         .upload_operations()
-        .operations(Box::pin(operations))
+        .operations(operations)
         .commit_message("multi-commit stream upload")
         .send()
         .await
@@ -1026,7 +1026,7 @@ async fn test_upload_operations_multi_commit() {
 
     let rejected = test_repo
         .upload_operations()
-        .operations(Box::pin(futures::stream::iter([Ok(CommitOperation::delete("f0.txt"))])))
+        .operations(futures::stream::iter([Ok(UploadOperation::bytes(".git/config", b"x".as_slice()))]))
         .send()
         .await;
     assert!(matches!(rejected, Err(HFError::InvalidParameter(_))));
