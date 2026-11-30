@@ -34,7 +34,7 @@ use bon::bon;
 pub use commits::{CommitAuthor, DiffEntry, GitCommitInfo, GitRefInfo, GitRefs};
 pub use diff::{GitStatus, HFDiffParseError, HFFileDiff};
 #[cfg(not(target_family = "wasm"))]
-pub use files::CommitOperationStream;
+pub use files::UploadOperation;
 pub use files::{
     AddSource, BlobLfsInfo, BlobSecurityInfo, CommitInfo, CommitOperation, FileMetadataInfo, LastCommitInfo,
     RepoTreeEntry, SourceByteStream, StreamFactory, StreamSource,

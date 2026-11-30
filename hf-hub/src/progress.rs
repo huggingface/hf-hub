@@ -25,10 +25,20 @@
 //!           │ (silent preflight: preupload API, LFS classification)
 //!   Progress ── Progress ── … ── Progress
 //!           │ (active upload — poll loop fires ~every 100ms)
-//!           │ (upload_folder only: CommitCompleted after each intermediate commit)
 //!   Committing
 //!           │ (silent: commit API round-trip)
 //!   Complete
+//! ```
+//!
+//! `upload_operations` / `upload_folder` may split the upload into several commits. They report
+//! `PullRequestOpened` once when `create_pr` opens a pull request (before its first commit), and
+//! `CommitCompleted` after every commit, including the final one. `Committing` is emitted once:
+//! before the final batch's commit(s) when the end of the input is already known, otherwise right
+//! after the last `CommitCompleted`:
+//!
+//! ```text
+//!   Start ── [PullRequestOpened] ── Progress … ── CommitCompleted ── Progress … ── CommitCompleted
+//!       ── … ── Committing ── CommitCompleted ── Complete
 //! ```
 //!
 //! ## Download event sequence
@@ -214,7 +224,11 @@ pub enum ProgressEvent {
 /// Lifecycle events for a single upload operation. See the [module-level
 /// docs](self) for the `Start` → `Progress` → `Committing` → `Complete` ordering and
 /// the silent-gap caveats.
+///
+/// `#[non_exhaustive]`: matches must include a wildcard arm so new events can be added without a
+/// SemVer break.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum UploadEvent {
     /// Upload has begun. For `upload_operations` / `upload_folder`, operations are discovered
     /// incrementally, so both totals are `0` here and `Progress::total_bytes` grows instead.
@@ -258,8 +272,20 @@ pub enum UploadEvent {
 
     /// Emitted once, immediately before the commit API call. Signals that all byte
     /// transfer is done; the call itself is silent until `Complete`. For a multi-commit
-    /// `upload_operations` / `upload_folder`, emitted before the final commit only.
+    /// `upload_operations` / `upload_folder`, emitted once: before the final batch is committed
+    /// when the end of the input is already known, otherwise after the last
+    /// [`CommitCompleted`](Self::CommitCompleted).
     Committing,
+
+    /// Emitted by `upload_operations` / `upload_folder` with `create_pr` once the pull request is
+    /// opened, before anything is committed to it. If the upload later fails, the pull request stays
+    /// open with the commits that landed; resume into it with `revision = "refs/pr/{pr_num}"`.
+    PullRequestOpened {
+        /// Number of the opened pull request.
+        pr_num: u64,
+        /// URL of the opened pull request.
+        pr_url: String,
+    },
 
     /// Emitted by `upload_operations` / `upload_folder` after each of its commits lands, including the final one.
     /// Large folders are uploaded as several commits; this reports each as it completes.
