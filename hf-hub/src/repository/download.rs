@@ -103,7 +103,17 @@ impl<T: RepoType> HFRepository<T> {
 
     #[cfg(not(target_family = "wasm"))]
     async fn download_file_inner(&self, params: &DownloadFileParams) -> HFResult<PathBuf> {
-        if params.local_dir.is_some() {
+        if let Some(local_dir) = &params.local_dir {
+            if params.local_files_only {
+                let dest_path = local_dir.join(&params.filename);
+                return if dest_path.is_file() {
+                    Ok(dest_path)
+                } else {
+                    Err(HFError::LocalEntryNotFound {
+                        path: params.filename.clone(),
+                    })
+                };
+            }
             self.download_file_to_local_dir(params).await
         } else {
             if !self.hf_client.cache_enabled() {
@@ -1580,6 +1590,33 @@ mod tests {
             matches!(result, Err(HFError::AuthRequired { ref context }) if context.url.ends_with("/xet-read-token/main")),
             "unexpected result: {result:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn local_dir_download_with_local_files_only_skips_network() {
+        let (client, server) = mock_hub(&[]).await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), b"{}").unwrap();
+        let repo = client.model("owner", "repo");
+
+        let hit = repo
+            .download_file()
+            .filename("config.json")
+            .local_dir(dir.path())
+            .local_files_only(true)
+            .send()
+            .await;
+        let miss = repo
+            .download_file()
+            .filename("missing.json")
+            .local_dir(dir.path())
+            .local_files_only(true)
+            .send()
+            .await;
+        server.abort();
+
+        assert_eq!(hit.unwrap(), dir.path().join("config.json"));
+        assert!(matches!(miss, Err(HFError::LocalEntryNotFound { .. })), "unexpected result: {miss:?}");
     }
 
     #[tokio::test]
