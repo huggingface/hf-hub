@@ -138,7 +138,7 @@ async fn test_bucket_upload_small_text_file() {
 }
 
 /// An explicit `recursive(false)` must collapse nested files into a directory entry the caller
-/// can descend into.
+/// can descend into, while leaving `recursive` unset keeps the Hub's recursive default.
 #[tokio::test]
 async fn test_bucket_list_tree_non_recursive_returns_directories() {
     let Some(client) = api() else { return };
@@ -185,6 +185,18 @@ async fn test_bucket_list_tree_non_recursive_returns_directories() {
     );
     assert!(!paths.contains(&"sub/nested.txt"), "non-recursive listing leaked a nested path, got {paths:?}");
     assert!(paths.contains(&"top.txt"), "expected the top-level file, got {paths:?}");
+
+    let default_entries: Vec<BucketTreeEntry> = bucket.list_tree().send().unwrap().try_collect().await.unwrap();
+    let default_paths: Vec<&str> = default_entries
+        .iter()
+        .map(|e| match e {
+            BucketTreeEntry::File { path, .. } | BucketTreeEntry::Directory { path, .. } => path.as_str(),
+        })
+        .collect();
+    assert!(
+        default_paths.contains(&"sub/nested.txt"),
+        "expected the Hub default listing to be recursive, got {default_paths:?}"
+    );
 
     delete_test_bucket(&client, &namespace, &name).await;
 }

@@ -140,8 +140,8 @@ impl HFBucket {
     /// # Parameters
     ///
     /// - `prefix`: filter results to entries under this prefix.
-    /// - `recursive`: traverse subdirectories. Only sent to the Hub when set; otherwise the endpoint's own default
-    ///   applies.
+    /// - `recursive`: traverse subdirectories. Only sent to the Hub when set; when unset the Hub's default applies,
+    ///   which is a recursive listing. Pass `false` to list only the immediate children of `prefix`.
     #[builder(finish_fn = send, derive(Debug, Clone))]
     pub fn list_tree(
         &self,
@@ -1256,64 +1256,7 @@ impl crate::blocking::HFBucketSync {
 
 #[cfg(test)]
 mod tests {
-    use futures::TryStreamExt;
-
-    use super::{BucketCopyFile, BucketCopySourceType, BucketTreeEntry, HFBucket};
-
-    /// Serves one empty JSON page and hands back the request target it was asked for.
-    async fn capture_tree_request(recursive: Option<bool>) -> String {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let served = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 2048];
-            let read = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await.unwrap();
-            let request = String::from_utf8_lossy(&buf[..read]).to_string();
-            let response =
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]";
-            let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, response.as_bytes()).await;
-            request.lines().next().unwrap_or_default().to_string()
-        });
-
-        let client = crate::HFClient::builder().endpoint(format!("http://{addr}")).build().unwrap();
-        let bucket = HFBucket::new(client, "my-org", "my-bucket");
-        let entries: Vec<BucketTreeEntry> = bucket
-            .list_tree()
-            .prefix("data")
-            .maybe_recursive(recursive)
-            .send()
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap();
-        assert!(entries.is_empty());
-
-        served.await.unwrap()
-    }
-
-    #[tokio::test]
-    async fn list_tree_omits_the_recursive_flag_by_default() {
-        let request = capture_tree_request(None).await;
-        assert!(!request.contains("recursive"), "expected no recursive param, got: {request}");
-    }
-
-    #[tokio::test]
-    async fn list_tree_sends_the_recursive_flag_when_set() {
-        let request = capture_tree_request(Some(false)).await;
-        assert!(request.contains("recursive=false"), "expected recursive=false, got: {request}");
-        let request = capture_tree_request(Some(true)).await;
-        assert!(request.contains("recursive=true"), "expected recursive=true, got: {request}");
-    }
-
-    #[tokio::test]
-    async fn list_tree_puts_the_prefix_in_the_path() {
-        let request = capture_tree_request(None).await;
-        assert!(
-            request.contains("/api/buckets/my-org/my-bucket/tree/data"),
-            "expected the prefix as a path segment, got: {request}"
-        );
-    }
+    use super::{BucketCopyFile, BucketCopySourceType, HFBucket};
 
     #[test]
     fn test_bucket_accessors() {
@@ -1358,5 +1301,48 @@ mod tests {
             content_type: None,
         };
         assert!(bare.size.is_none() && bare.mtime.is_none() && bare.content_type.is_none());
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod list_tree_tests {
+    use futures::TryStreamExt;
+
+    use super::BucketTreeEntry;
+    use crate::test_support::mock_hub;
+
+    const EMPTY_PAGE: &str =
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]";
+
+    async fn list_tree_against(request_line: &str, recursive: Option<bool>) {
+        let (client, server) = mock_hub(&[(request_line, EMPTY_PAGE)]).await;
+        let entries: crate::HFResult<Vec<BucketTreeEntry>> = match client
+            .bucket("my-org", "my-bucket")
+            .list_tree()
+            .prefix("data")
+            .maybe_recursive(recursive)
+            .send()
+        {
+            Ok(stream) => stream.try_collect().await,
+            Err(err) => Err(err),
+        };
+        server.abort();
+        let entries = entries.unwrap_or_else(|err| panic!("expected request `{request_line}` to match: {err}"));
+        assert!(entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_tree_omits_the_recursive_flag_by_default() {
+        list_tree_against("GET /api/buckets/my-org/my-bucket/tree/data HTTP/1.1", None).await;
+    }
+
+    #[tokio::test]
+    async fn list_tree_sends_recursive_false_when_set() {
+        list_tree_against("GET /api/buckets/my-org/my-bucket/tree/data?recursive=false HTTP/1.1", Some(false)).await;
+    }
+
+    #[tokio::test]
+    async fn list_tree_sends_recursive_true_when_set() {
+        list_tree_against("GET /api/buckets/my-org/my-bucket/tree/data?recursive=true HTTP/1.1", Some(true)).await;
     }
 }
