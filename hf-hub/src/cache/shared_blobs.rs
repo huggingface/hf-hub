@@ -173,7 +173,9 @@ fn try_sweep(cache_dir: &Path, store: &Path, entry: &Path) -> std::io::Result<u6
             return Ok(0);
         }
         let size = std::fs::symlink_metadata(entry)?.len();
-        super::delete::try_delete(entry, "shared blob")?;
+        if !super::delete::try_delete(entry, "shared blob")? {
+            return Ok(0);
+        }
         super::delete::try_delete(&manifest, "shared blob manifest")?;
         return Ok(size);
     }
