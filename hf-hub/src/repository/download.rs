@@ -106,10 +106,9 @@ fn ensure_relative_repo_path(filename: &str) -> Result<(), String> {
         return Err(format!("file path {filename:?} must not contain a '..' segment"));
     }
     let anchored = filename.starts_with(['/', '\\'])
-        || filename.split('/').any(|part| {
-            let bytes = part.as_bytes();
-            part.starts_with('\\') || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
-        });
+        || filename
+            .split('/')
+            .any(|part| part.starts_with('\\') || part.chars().nth(1) == Some(':'));
     if anchored {
         return Err(format!(
             "file path {filename:?} must be relative to the repository root (no absolute, drive or UNC path)"
@@ -1474,6 +1473,7 @@ mod tests {
             "dir/./file",
             "dir/..hidden/file..txt",
             "weights:v2/model.bin",
+            ":leading-colon.txt",
         ] {
             assert!(super::ensure_relative_repo_path(path).is_ok(), "{path}");
         }
@@ -1502,6 +1502,9 @@ mod tests {
             r"C:\escape.txt",
             "C:escape.txt",
             "a/C:escape.txt",
+            "1:escape.txt",
+            "::escape.txt",
+            "\u{e9}:escape.txt",
             r"\escape.txt",
             r"\server\share\x",
             r"a/\server\share\x",
