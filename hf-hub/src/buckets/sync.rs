@@ -184,7 +184,14 @@ fn matches_filters(path: &str, include: &[GlobMatcher], exclude: &[GlobMatcher])
     false
 }
 
-fn list_local_files(root: &Path) -> HFResult<HashMap<String, (u64, f64)>> {
+async fn list_local_files(root: &Path) -> HFResult<HashMap<String, (u64, f64)>> {
+    let root = root.to_path_buf();
+    tokio::task::spawn_blocking(move || list_local_files_blocking(&root))
+        .await
+        .map_err(|e| HFError::Other(format!("Local file listing task failed: {e}")))?
+}
+
+fn list_local_files_blocking(root: &Path) -> HFResult<HashMap<String, (u64, f64)>> {
     let mut result = HashMap::new();
     let mut stack = vec![root.to_path_buf()];
 
@@ -739,7 +746,7 @@ impl HFBucket {
 
         match params.direction {
             BucketSyncDirection::Upload => {
-                let all_local = list_local_files(&params.local_path)?;
+                let all_local = list_local_files(&params.local_path).await?;
                 let local_files: HashMap<String, (u64, f64)> = all_local
                     .into_iter()
                     .filter(|(k, _)| matches_filters(k, &include, &exclude))
@@ -752,7 +759,7 @@ impl HFBucket {
             BucketSyncDirection::Download => {
                 std::fs::create_dir_all(&params.local_path)?;
 
-                let all_local = list_local_files(&params.local_path)?;
+                let all_local = list_local_files(&params.local_path).await?;
                 let local_files: HashMap<String, (u64, f64)> = all_local
                     .into_iter()
                     .filter(|(k, _)| matches_filters(k, &include, &exclude))
