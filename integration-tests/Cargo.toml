@@ -5,11 +5,11 @@ edition = "2024"
 publish = false
 
 [dependencies]
-hf-hub = { path = "../hf-hub", features = ["blocking"] }
 sha2 = "0.11"
 
 [dev-dependencies]
 futures = "0.3"
+hf-hub = { path = "../hf-hub", features = ["blocking"] }
 rand = "0.10"
 serde_json = "1"
 serial_test = "3"

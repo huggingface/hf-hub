@@ -140,7 +140,8 @@ impl HFBucket {
     /// # Parameters
     ///
     /// - `prefix`: filter results to entries under this prefix.
-    /// - `recursive` (default `false`): traverse subdirectories.
+    /// - `recursive`: traverse subdirectories. Only sent to the Hub when set; when unset the Hub's default applies,
+    ///   which is a recursive listing. Pass `false` to list only the immediate children of `prefix`.
     #[builder(finish_fn = send, derive(Debug, Clone))]
     pub fn list_tree(
         &self,
@@ -148,8 +149,7 @@ impl HFBucket {
         #[builder(into)]
         prefix: Option<String>,
         /// Traverse subdirectories.
-        #[builder(default)]
-        recursive: bool,
+        recursive: Option<bool>,
     ) -> HFResult<impl Stream<Item = HFResult<BucketTreeEntry>> + '_> {
         let bucket_id = self.bucket_id();
         let url_str = format!("{}/api/buckets/{}/tree", self.hf_client.endpoint(), bucket_id);
@@ -159,8 +159,8 @@ impl HFBucket {
         }
 
         let mut query = vec![];
-        if recursive {
-            query.push(("recursive".to_string(), "true".to_string()));
+        if let Some(recursive) = recursive {
+            query.push(("recursive".to_string(), recursive.to_string()));
         }
 
         Ok(self.hf_client.paginate(url, query, None))
@@ -1167,10 +1167,10 @@ impl crate::blocking::HFBucketSync {
     pub fn list_tree(
         &self,
         #[builder(into)] prefix: Option<String>,
-        #[builder(default)] recursive: bool,
+        recursive: Option<bool>,
     ) -> HFResult<Vec<BucketTreeEntry>> {
         self.runtime.block_on(async move {
-            let stream = self.inner.list_tree().maybe_prefix(prefix).recursive(recursive).send()?;
+            let stream = self.inner.list_tree().maybe_prefix(prefix).maybe_recursive(recursive).send()?;
             futures::pin_mut!(stream);
             let mut items = Vec::new();
             while let Some(item) = stream.next().await {
@@ -1301,5 +1301,48 @@ mod tests {
             content_type: None,
         };
         assert!(bare.size.is_none() && bare.mtime.is_none() && bare.content_type.is_none());
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod list_tree_tests {
+    use futures::TryStreamExt;
+
+    use super::BucketTreeEntry;
+    use crate::test_support::mock_hub;
+
+    const EMPTY_PAGE: &str =
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]";
+
+    async fn list_tree_against(request_line: &str, recursive: Option<bool>) {
+        let (client, server) = mock_hub(&[(request_line, EMPTY_PAGE)]).await;
+        let entries: crate::HFResult<Vec<BucketTreeEntry>> = match client
+            .bucket("my-org", "my-bucket")
+            .list_tree()
+            .prefix("data")
+            .maybe_recursive(recursive)
+            .send()
+        {
+            Ok(stream) => stream.try_collect().await,
+            Err(err) => Err(err),
+        };
+        server.abort();
+        let entries = entries.unwrap_or_else(|err| panic!("expected request `{request_line}` to match: {err}"));
+        assert!(entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_tree_omits_the_recursive_flag_by_default() {
+        list_tree_against("GET /api/buckets/my-org/my-bucket/tree/data HTTP/1.1", None).await;
+    }
+
+    #[tokio::test]
+    async fn list_tree_sends_recursive_false_when_set() {
+        list_tree_against("GET /api/buckets/my-org/my-bucket/tree/data?recursive=false HTTP/1.1", Some(false)).await;
+    }
+
+    #[tokio::test]
+    async fn list_tree_sends_recursive_true_when_set() {
+        list_tree_against("GET /api/buckets/my-org/my-bucket/tree/data?recursive=true HTTP/1.1", Some(true)).await;
     }
 }
