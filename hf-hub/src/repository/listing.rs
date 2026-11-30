@@ -401,6 +401,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn file_metadata_rejects_xet_file_without_linked_size() {
+        let (client, server) = mock_hub(&[(
+            "HEAD /owner/repo/resolve/main/model.bin HTTP/1.1",
+            "HTTP/1.1 302 Found\r\nLocation: {endpoint}/cdn\r\nX-Repo-Commit: deadbeef\r\nX-Linked-Etag: \"realsha\"\r\nX-Xet-Hash: abc123\r\nContent-Length: 1102\r\nConnection: close\r\n\r\n",
+        )])
+        .await;
+        let result = client
+            .model("owner", "repo")
+            .get_file_metadata()
+            .filepath("model.bin")
+            .send()
+            .await;
+        server.abort();
+        assert!(
+            matches!(&result, Err(crate::HFError::MalformedResponse { what, .. }) if what.contains("X-Linked-Size") && what.contains("model.bin")),
+            "unexpected result: {result:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn file_metadata_surfaces_missing_file_errors() {
         let (client, server) = mock_hub(&[]).await;
         let result = client

@@ -559,14 +559,13 @@ impl<T: RepoType> HFRepository<T> {
         filename: &str,
         local_dir: &std::path::Path,
         head_response: &reqwest::Response,
+        file_size: u64,
         progress: &Option<Progress>,
     ) -> HFResult<PathBuf> {
         let repo_path = self.repo_path();
         let api_segment = self.repo_type.plural();
         let file_hash = crate::repository::extract_xet_hash(head_response)
             .ok_or_else(|| HFError::malformed_response("missing X-Xet-Hash header"))?;
-
-        let file_size = crate::repository::extract_xet_file_size(head_response, filename)?;
 
         let token_url = repo_xet_token_url(&self.hf_client, "read", &repo_path, api_segment, revision);
         let conn = fetch_xet_connection_info(
