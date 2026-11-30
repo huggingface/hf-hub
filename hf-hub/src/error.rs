@@ -58,6 +58,33 @@ pub(crate) fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
     raw.trim().parse::<u64>().ok().map(Duration::from_secs)
 }
 
+/// Seconds until reset from a Hub `RateLimit` header such as
+/// `"api";r=0;t=55, "resolvers";r=10;t=300`. Only exhausted policies (`r=0`) count; when several
+/// are exhausted the longest reset wins, and `None` means no policy is exhausted.
+pub(crate) fn parse_rate_limit_reset(headers: &HeaderMap) -> Option<Duration> {
+    let raw = headers.get("ratelimit")?.to_str().ok()?;
+    raw.split(',')
+        .filter_map(|policy| {
+            let mut remaining = None;
+            let mut reset = None;
+            for param in policy.split(';').skip(1) {
+                match param.trim().split_once('=') {
+                    Some(("r", value)) => remaining = value.trim().parse::<u64>().ok(),
+                    Some(("t", value)) => reset = value.trim().parse::<u64>().ok(),
+                    _ => {},
+                }
+            }
+            (remaining? == 0).then_some(reset?)
+        })
+        .max()
+        .map(Duration::from_secs)
+}
+
+/// The wait a 429 response asks for: an exhausted `RateLimit` reset, else `Retry-After`.
+pub(crate) fn parse_rate_limit_wait(headers: &HeaderMap) -> Option<Duration> {
+    parse_rate_limit_reset(headers).or_else(|| parse_retry_after(headers))
+}
+
 fn format_http_detail(ctx: &HttpErrorContext) -> String {
     let mut detail = String::new();
 
@@ -403,6 +430,42 @@ mod tests {
     fn retry_after_absent() {
         let h = HeaderMap::new();
         assert_eq!(parse_retry_after(&h), None);
+    }
+
+    fn rate_limit_headers(value: &'static str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert("RateLimit", HeaderValue::from_static(value));
+        h
+    }
+
+    #[test]
+    fn rate_limit_reset_single_policy() {
+        assert_eq!(parse_rate_limit_reset(&rate_limit_headers("\"api\";r=0;t=55")), Some(Duration::from_secs(55)));
+        assert_eq!(parse_rate_limit_reset(&rate_limit_headers("\"api\";r=5;t=55")), None);
+        assert_eq!(parse_rate_limit_reset(&rate_limit_headers("\"api\";r=0")), None);
+        assert_eq!(parse_rate_limit_reset(&rate_limit_headers("garbage")), None);
+    }
+
+    #[test]
+    fn rate_limit_reset_multiple_policies() {
+        assert_eq!(
+            parse_rate_limit_reset(&rate_limit_headers("\"api\";r=0;t=55, \"resolvers\";r=10;t=300")),
+            Some(Duration::from_secs(55))
+        );
+        assert_eq!(
+            parse_rate_limit_reset(&rate_limit_headers("\"api\";r=0;t=55, \"resolvers\";r=0;t=300")),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(parse_rate_limit_reset(&rate_limit_headers("\"api\";r=3;t=55, \"resolvers\";r=10;t=300")), None);
+    }
+
+    #[test]
+    fn rate_limit_wait_falls_back_to_retry_after() {
+        let mut h = rate_limit_headers("\"api\";r=5;t=55");
+        h.insert(reqwest::header::RETRY_AFTER, HeaderValue::from_static("3"));
+        assert_eq!(parse_rate_limit_wait(&h), Some(Duration::from_secs(3)));
+        h.insert("RateLimit", HeaderValue::from_static("\"api\";r=0;t=55"));
+        assert_eq!(parse_rate_limit_wait(&h), Some(Duration::from_secs(55)));
     }
 
     #[test]

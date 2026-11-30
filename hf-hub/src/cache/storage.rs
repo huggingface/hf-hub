@@ -1,9 +1,13 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
-use super::{CachedFileInfo, CachedIncompleteFileInfo, CachedRepoInfo, CachedRevisionInfo, HFCacheInfo, shared_blobs};
+use super::{
+    CacheScanWarning, CachedFileInfo, CachedIncompleteFileInfo, CachedRepoInfo, CachedRevisionInfo, HFCacheInfo,
+    shared_blobs,
+};
 
 pub(crate) struct CacheLock {
     _file: File,
@@ -227,11 +231,15 @@ struct BlobInfo {
 /// A pointer into the shared-blob store reports its repo-level `blobs/<etag>` link as the
 /// blob path, as Python does, rather than the store payload. `store` pairs the canonical
 /// store directory with the repo's canonical `blobs/` directory.
-fn resolve_blob_info(file_path: &Path, store: Option<(&Path, &Path)>) -> Result<BlobInfo, String> {
-    let resolved =
-        std::fs::canonicalize(file_path).map_err(|e| format!("Cannot resolve {}: {}", file_path.display(), e))?;
-    let meta =
-        std::fs::metadata(&resolved).map_err(|e| format!("Cannot read blob for {}: {}", file_path.display(), e))?;
+fn resolve_blob_info(file_path: &Path, store: Option<(&Path, &Path)>) -> Result<BlobInfo, CacheScanWarning> {
+    let resolved = std::fs::canonicalize(file_path).map_err(|e| CacheScanWarning::UnresolvablePointer {
+        path: file_path.to_path_buf(),
+        source: Arc::new(e),
+    })?;
+    let meta = std::fs::metadata(&resolved).map_err(|e| CacheScanWarning::UnreadableBlob {
+        path: file_path.to_path_buf(),
+        source: Arc::new(e),
+    })?;
     let shared_link = store
         .filter(|(store, _)| resolved.starts_with(store))
         .and_then(|(store, repo_blobs)| shared_blobs::repo_link_for_pointer(store, repo_blobs, file_path))
@@ -249,7 +257,7 @@ fn scan_snapshot(
     snap_path: &Path,
     store: Option<(&Path, &Path)>,
     physical_blobs: &mut HashMap<PathBuf, u64>,
-    warnings: &mut Vec<String>,
+    warnings: &mut Vec<CacheScanWarning>,
 ) -> Vec<CachedFileInfo> {
     let mut files = Vec::new();
     let mut stack = vec![snap_path.to_path_buf()];
@@ -270,8 +278,8 @@ fn scan_snapshot(
 
                 let blob = match resolve_blob_info(&file_path, store) {
                     Ok(b) => b,
-                    Err(msg) => {
-                        warnings.push(msg);
+                    Err(warning) => {
+                        warnings.push(warning);
                         continue;
                     },
                 };
@@ -295,6 +303,13 @@ fn scan_snapshot(
 }
 
 pub(crate) async fn scan_cache_dir(cache_dir: &Path) -> crate::error::HFResult<HFCacheInfo> {
+    let cache_dir = cache_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || scan_cache_dir_blocking(&cache_dir))
+        .await
+        .map_err(|e| crate::error::HFError::Other(format!("Cache scan task failed: {e}")))?
+}
+
+fn scan_cache_dir_blocking(cache_dir: &Path) -> crate::error::HFResult<HFCacheInfo> {
     let mut repos = Vec::new();
     let mut warnings = Vec::new();
     let store = shared_blobs::store_dir(cache_dir);
@@ -419,6 +434,7 @@ mod tests {
         no_exist_path, parse_repo_folder_name, read_commit_refs, read_ref, ref_path, repo_folder_name, scan_cache_dir,
         snapshot_path, write_ref,
     };
+    use crate::cache::CacheScanWarning;
 
     #[test]
     fn test_repo_folder_name_model_with_org() {
@@ -749,5 +765,23 @@ mod tests {
         assert!(rev_sizes.iter().all(|&s| s == 100));
         assert_eq!(result.repos[0].size_on_disk, 100);
         assert_eq!(result.size_on_disk, 100);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_scan_broken_pointer_warns() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap = dir.path().join("models--org--repo/snapshots/abc123");
+        std::fs::create_dir_all(&snap).unwrap();
+        let pointer = snap.join("model.bin");
+        std::os::unix::fs::symlink("../../blobs/missing", &pointer).unwrap();
+
+        let result = scan_cache_dir(dir.path()).await.unwrap();
+
+        assert!(result.repos[0].revisions[0].files.is_empty());
+        assert!(matches!(
+            result.warnings.as_slice(),
+            [CacheScanWarning::UnresolvablePointer { path, .. }] if *path == pointer
+        ));
     }
 }
