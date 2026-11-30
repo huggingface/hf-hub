@@ -208,7 +208,8 @@ hf-hub/
 │   │   │   ├── mod.rs              # HFBucket handle, bucket types, create/list/tree/batch/download
 │   │   │   └── sync.rs             # BucketSync* types, HFBucket::sync — plan computation and execution
 │   │   └── cache/
-│   │       ├── mod.rs              # CachedFileInfo/CachedRepoInfo/HFCacheInfo + scan_cache API
+│   │       ├── mod.rs              # CachedFileInfo/CachedRepoInfo/HFCacheInfo + scan_cache/delete_cached_revision API
+│   │       ├── delete.rs           # pub(crate) plan/apply for deleting one cached revision
 │   │       └── storage.rs          # pub(crate) on-disk plumbing: scan, locking, ref read/write, symlinks
 │   ├── tests/
 │   │   └── future_size.rs          # Regression tests: heavyweight builder send() futures stay boxed/small

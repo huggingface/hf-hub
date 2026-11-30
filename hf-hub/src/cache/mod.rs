@@ -12,7 +12,7 @@
 //! while revision-level sizes are not — see [`CachedRepoInfo::size_on_disk`]
 //! and [`CachedRevisionInfo::size_on_disk`].
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -141,11 +141,13 @@ pub enum CacheScanWarning {
 /// Outcome of deleting one cached revision, returned by [`HFRepository::delete_cached_revision`].
 #[derive(Debug, Clone)]
 pub struct DeletedRevision {
-    /// Bytes reclaimed on disk: blobs that became unreferenced by removing this revision,
-    /// plus the revision's `.no_exist` entries and, if this was the last cached revision, the
-    /// repo's cache folder and blob-lock directory.
+    /// Bytes actually removed from disk: blobs that became unreferenced by removing this
+    /// revision, the revision's `.no_exist` entries, and, where snapshot pointers are plain
+    /// copies rather than symlinks (Windows), the copies themselves. Anything that could not be
+    /// removed (missing, or permission denied) is not counted.
     pub freed_size: u64,
-    /// Whether the repo's cache folder was removed because no revisions remained.
+    /// Whether the repo's cache folder was removed because no revisions remained and nothing
+    /// else (an in-progress download, a leftover blob or ref) was left in it.
     pub repo_removed: bool,
 }
 
@@ -177,13 +179,17 @@ impl crate::blocking::HFClientSync {
 impl<T: RepoType> HFRepository<T> {
     /// Delete one cached revision of this repository from the local cache.
     ///
-    /// Removes the revision's snapshot directory and its `.no_exist` entries, then frees any
-    /// blob under `blobs/` that no other cached revision of this repo still references. If this
-    /// was the last cached revision, the repo's whole cache folder (including its blob-lock
-    /// directory) is removed too, and [`DeletedRevision::repo_removed`] is `true`.
+    /// `revision` is a commit hash or a ref name (a branch, tag or `refs/pr/<n>`) resolved to a
+    /// commit through the repo's cached refs. Removes the revision's snapshot directory, every
+    /// ref pointing at it, and its `.no_exist` entries, then frees any blob under `blobs/` that
+    /// no other cached revision of this repo still references. If this was the last cached
+    /// revision and the repo's cache folder holds nothing else, the folder is removed too and
+    /// [`DeletedRevision::repo_removed`] is `true`.
     ///
-    /// Returns [`HFError::CacheNotEnabled`] if the client has no local cache, or
-    /// [`HFError::LocalEntryNotFound`] if `revision` is not cached.
+    /// Returns [`HFError::CacheNotEnabled`] if the client has no local cache,
+    /// [`HFError::LocalEntryNotFound`] if `revision` is not cached,
+    /// [`HFError::InvalidParameter`] if `revision` is not a valid commit or ref name, or an
+    /// error, without touching refs or blobs, if the snapshot directory can't be removed.
     #[builder(finish_fn = send, derive(Debug, Clone))]
     pub async fn delete_cached_revision(&self, #[builder(into)] revision: String) -> HFResult<DeletedRevision> {
         if !self.hf_client.cache_enabled() {
@@ -200,18 +206,13 @@ impl<T: RepoType> HFRepository<T> {
                 .map_err(|e| HFError::Other(format!("delete_cached_revision plan task failed: {e}")))??
         };
 
-        // The plan carries its own copies of the repo folder and locks directory, already
-        // derived from `cache_dir`/`repo_folder` — reuse them instead of rederiving.
-        let repo_folder = plan.folder.clone();
-        let locks_dir = plan.locks_dir.clone();
-
         // Sort so every caller acquires locks in the same global order, regardless of which
         // blobs a given deletion happens to touch — this is what makes two overlapping
         // deletions unable to deadlock against each other.
-        let mut candidate_etags = plan.candidate_etags.clone();
-        candidate_etags.sort();
-        let mut guards = Vec::with_capacity(candidate_etags.len());
-        for etag in &candidate_etags {
+        let mut doomed_etags = plan.doomed_etags.clone();
+        doomed_etags.sort();
+        let mut guards = Vec::with_capacity(doomed_etags.len());
+        for etag in &doomed_etags {
             guards.push(storage::acquire_lock(&cache_dir, &repo_folder, etag).await?);
         }
 
@@ -219,31 +220,10 @@ impl<T: RepoType> HFRepository<T> {
             .await
             .map_err(|e| HFError::Other(format!("delete_cached_revision apply task failed: {e}")))??;
 
-        // Only drop the locks once `apply` has finished with them. The locks directory is
-        // removed after that, never before: each lock is an open file handle, and Windows
-        // cannot delete a file that is still open.
         drop(guards);
 
-        let mut freed_size = outcome.freed;
-        if outcome.repo_removed {
-            let freed_locks = tokio::task::spawn_blocking(move || -> HFResult<u64> {
-                match std::fs::metadata(&locks_dir) {
-                    Ok(_) => {
-                        let size = dir_size(&locks_dir)?;
-                        std::fs::remove_dir_all(&locks_dir)?;
-                        Ok(size)
-                    },
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
-                    Err(e) => Err(e.into()),
-                }
-            })
-            .await
-            .map_err(|e| HFError::Other(format!("delete_cached_revision locks cleanup task failed: {e}")))??;
-            freed_size += freed_locks;
-        }
-
         Ok(DeletedRevision {
-            freed_size,
+            freed_size: outcome.freed,
             repo_removed: outcome.repo_removed,
         })
     }
@@ -261,22 +241,9 @@ impl<T: RepoType> crate::blocking::HFRepositorySync<T> {
     }
 }
 
-/// Total size in bytes of all files under `path`, recursing into subdirectories.
-fn dir_size(path: &Path) -> std::io::Result<u64> {
-    let mut total = 0u64;
-    for entry in std::fs::read_dir(path)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            total += dir_size(&entry.path())?;
-        } else {
-            total += entry.metadata()?.len();
-        }
-    }
-    Ok(total)
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::time::Duration;
 
     use super::*;
@@ -343,7 +310,7 @@ mod tests {
 
     #[cfg(not(windows))]
     #[tokio::test]
-    async fn test_delete_last_revision_removes_repo_and_locks_dir() {
+    async fn test_delete_last_revision_removes_repo_but_not_locks_dir() {
         let dir = tempfile::tempdir().unwrap();
         let client = HFClient::builder().cache_dir(dir.path()).build().unwrap();
         let repo_folder = storage::repo_folder_name("test/repo", "models");
@@ -354,7 +321,59 @@ mod tests {
 
         assert!(outcome.repo_removed);
         assert!(!dir.path().join(&repo_folder).exists());
-        assert!(!dir.path().join(".locks").join(&repo_folder).exists());
+        assert!(dir.path().join(".locks").join(&repo_folder).exists());
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn test_delete_cached_revision_by_branch_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = HFClient::builder().cache_dir(dir.path()).build().unwrap();
+        let repo_folder = storage::repo_folder_name("test/repo", "models");
+        write_single_revision(dir.path(), &repo_folder, "commit1", "etag1", b"hello world");
+        write_single_revision(dir.path(), &repo_folder, "commit2", "etag2", b"other revision content");
+        storage::write_ref(dir.path(), &repo_folder, "main", "commit2").await.unwrap();
+
+        let repo = client.model("test", "repo");
+        let outcome = repo.delete_cached_revision().revision("main").send().await.unwrap();
+
+        assert_eq!(outcome.freed_size, "other revision content".len() as u64);
+        assert!(!storage::ref_path(dir.path(), &repo_folder, "main").exists());
+        assert!(!storage::blob_path(dir.path(), &repo_folder, "etag2").exists());
+        assert!(storage::blob_path(dir.path(), &repo_folder, "etag1").exists());
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_concurrent_deletes_of_revisions_sharing_a_blob() {
+        for _ in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let client = HFClient::builder().cache_dir(dir.path()).build().unwrap();
+            let repo_folder = storage::repo_folder_name("test/repo", "models");
+            write_single_revision(dir.path(), &repo_folder, "commit1", "shared", b"hello world");
+            let pointer = storage::snapshot_path(dir.path(), &repo_folder, "commit2", "file.txt");
+            std::fs::create_dir_all(pointer.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink("../../blobs/shared", &pointer).unwrap();
+
+            let first = client.model("test", "repo");
+            let second = client.model("test", "repo");
+            let deletes = async {
+                tokio::join!(
+                    tokio::spawn(async move { first.delete_cached_revision().revision("commit1").send().await }),
+                    tokio::spawn(async move { second.delete_cached_revision().revision("commit2").send().await }),
+                )
+            };
+            let (a, b) = tokio::time::timeout(Duration::from_secs(10), deletes)
+                .await
+                .expect("concurrent deletes deadlocked");
+            let a = a.unwrap().unwrap();
+            let b = b.unwrap().unwrap();
+
+            assert_eq!(a.freed_size + b.freed_size, "hello world".len() as u64);
+            assert!(!storage::blob_path(dir.path(), &repo_folder, "shared").exists(), "blob leaked");
+            assert!(a.repo_removed || b.repo_removed);
+            assert!(!dir.path().join(&repo_folder).exists());
+        }
     }
 
     #[tokio::test]
