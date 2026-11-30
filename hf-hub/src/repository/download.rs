@@ -1923,6 +1923,115 @@ mod tests {
         );
     }
 
+    fn snapshot_listing_route(paths: &[&str]) -> (String, String) {
+        let entries: Vec<String> = paths
+            .iter()
+            .map(|path| format!(r#"{{"type":"file","oid":"x","size":2,"path":"{path}"}}"#))
+            .collect();
+        let listing = format!("[{}]", entries.join(","));
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{listing}",
+            listing.len()
+        );
+        let request = format!("GET /api/models/owner/repo/tree/{TEST_COMMIT}?recursive=true HTTP/1.1");
+        (request, response)
+    }
+
+    fn sizeless_xet_redirect() -> String {
+        format!(
+            "HTTP/1.1 302 Found\r\nLocation: {{endpoint}}/cdn\r\nX-Repo-Commit: {TEST_COMMIT}\r\nX-Linked-Etag: \"{TEST_ETAG}\"\r\nX-Xet-Hash: abc123\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+    }
+
+    #[tokio::test]
+    async fn snapshot_download_rejects_uncached_xet_file_without_linked_size() {
+        let (listing_request, listing_response) = snapshot_listing_route(&["config.json", "model.bin"]);
+        let config_response = format!(
+            "HTTP/1.1 200 OK\r\nETag: \"etag-config\"\r\nX-Repo-Commit: {TEST_COMMIT}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n"
+        );
+        let config_get_response = format!("{config_response}{{}}");
+        let config_head = format!("HEAD /owner/repo/resolve/{TEST_COMMIT}/config.json HTTP/1.1");
+        let config_get = format!("GET /owner/repo/resolve/{TEST_COMMIT}/config.json HTTP/1.1");
+        let model_head = format!("HEAD /owner/repo/resolve/{TEST_COMMIT}/model.bin HTTP/1.1");
+        let xet_redirect = sizeless_xet_redirect();
+        let (hub, server) = mock_hub(&[
+            (&listing_request, &listing_response),
+            (&config_head, &config_response),
+            (&config_get, &config_get_response),
+            (&model_head, &xet_redirect),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let client = HFClientBuilder::new()
+            .endpoint(hub.endpoint())
+            .cache_dir(dir.path())
+            .retry_max_attempts(0)
+            .build()
+            .unwrap();
+        let result = client
+            .model("owner", "repo")
+            .snapshot_download()
+            .revision(TEST_COMMIT)
+            .send()
+            .await;
+        server.abort();
+        assert!(
+            matches!(&result, Err(HFError::MalformedResponse { what, .. }) if what.contains("X-Linked-Size") && what.contains("model.bin")),
+            "unexpected result: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_download_reuses_cached_xet_blob_without_linked_size() {
+        let (listing_request, listing_response) = snapshot_listing_route(&["model.bin"]);
+        let model_head = format!("HEAD /owner/repo/resolve/{TEST_COMMIT}/model.bin HTTP/1.1");
+        let xet_redirect = sizeless_xet_redirect();
+        let (hub, server) = mock_hub(&[(&listing_request, &listing_response), (&model_head, &xet_redirect)]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let repo_folder = "models--owner--repo";
+        let blob = cache::blob_path(dir.path(), repo_folder, TEST_ETAG);
+        std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        std::fs::write(&blob, b"cached xet content").unwrap();
+        let client = HFClientBuilder::new()
+            .endpoint(hub.endpoint())
+            .cache_dir(dir.path())
+            .retry_max_attempts(0)
+            .build()
+            .unwrap();
+        let result = client
+            .model("owner", "repo")
+            .snapshot_download()
+            .revision(TEST_COMMIT)
+            .send()
+            .await;
+        server.abort();
+        assert!(result.is_ok(), "unexpected result: {result:?}");
+        let snapshot_dir = result.unwrap();
+        assert_eq!(snapshot_dir, dir.path().join(repo_folder).join("snapshots").join(TEST_COMMIT));
+        assert_eq!(std::fs::read(snapshot_dir.join("model.bin")).unwrap(), b"cached xet content");
+    }
+
+    #[tokio::test]
+    async fn snapshot_download_skips_existing_local_xet_file_without_linked_size() {
+        let (listing_request, listing_response) = snapshot_listing_route(&["model.bin"]);
+        let model_head = format!("HEAD /owner/repo/resolve/{TEST_COMMIT}/model.bin HTTP/1.1");
+        let xet_redirect = sizeless_xet_redirect();
+        let (client, server) = mock_hub(&[(&listing_request, &listing_response), (&model_head, &xet_redirect)]).await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("model.bin"), b"local xet content").unwrap();
+        let result = client
+            .model("owner", "repo")
+            .snapshot_download()
+            .revision(TEST_COMMIT)
+            .local_dir(dir.path())
+            .send()
+            .await;
+        server.abort();
+        assert!(result.is_ok(), "unexpected result: {result:?}");
+        assert_eq!(result.unwrap(), dir.path());
+        assert_eq!(std::fs::read(dir.path().join("model.bin")).unwrap(), b"local xet content");
+    }
+
     #[tokio::test]
     async fn stream_downloads_plain_http_files() {
         let (client, server) = mock_hub(&[
