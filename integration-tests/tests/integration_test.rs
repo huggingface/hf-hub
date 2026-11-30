@@ -1081,6 +1081,108 @@ async fn test_upload_folder_multi_commit_create_pr() {
     delete_test_repo(&client, &repo_id).await;
 }
 
+const LFS_TEST_FILE_SIZE: usize = 3 * 1024 * 1024;
+
+fn lfs_test_content(index: usize) -> Vec<u8> {
+    (0..LFS_TEST_FILE_SIZE)
+        .map(|offset| (offset.wrapping_mul(31) ^ index.wrapping_mul(7919)) as u8)
+        .collect()
+}
+
+/// Uploads a folder whose LFS (`*.bin`) files sort into both the first and the last of at least
+/// two commits, then checks every file landed on `revision` (or on the opened PR) intact.
+async fn upload_folder_with_lfs_files_across_commits(create_pr: bool) {
+    let Some(client) = api() else { return };
+    if !write_enabled() {
+        return;
+    }
+    let repo_id = create_test_repo(&client).await;
+    let test_repo = repo(&client, &repo_id);
+
+    // The initial batch holds 250 files, so 300 text files force at least two commits.
+    let dir = tempfile::tempdir().unwrap();
+    write_many_small_files(dir.path(), 300);
+    let mut lfs_files = Vec::new();
+    for (index, subdir) in ["a_weights", "z_weights"].into_iter().enumerate() {
+        std::fs::create_dir_all(dir.path().join(subdir)).unwrap();
+        let path = format!("{subdir}/model.bin");
+        let content = lfs_test_content(index);
+        std::fs::write(dir.path().join(&path), &content).unwrap();
+        lfs_files.push((path, content));
+    }
+
+    let commits_before = count_commits(&test_repo, "main").await;
+    let commit = test_repo
+        .upload_folder()
+        .folder_path(dir.path().to_path_buf())
+        .commit_message("multi-commit upload with LFS files")
+        .create_pr(create_pr)
+        .send()
+        .await
+        .unwrap();
+    assert!(commit.commit_oid.is_some());
+    let revision = if create_pr {
+        let pr_num = commit.pr_num.expect("a pull request should have been opened");
+        assert!(commit.pr_url.is_some());
+        format!("refs/pr/{pr_num}")
+    } else {
+        "main".to_string()
+    };
+
+    let commits_after = count_commits(&test_repo, &revision).await;
+    assert!(
+        commits_after >= commits_before + 2,
+        "expected multiple commits on {revision} (before={commits_before}, after={commits_after})"
+    );
+
+    let stream = test_repo.list_tree().revision(revision.clone()).recursive(true).send().unwrap();
+    futures::pin_mut!(stream);
+    let mut txt_count = 0;
+    let mut lfs_entries = std::collections::HashMap::new();
+    while let Some(entry) = stream.next().await {
+        if let RepoTreeEntry::File { path, size, lfs, .. } = entry.unwrap() {
+            if path.ends_with(".txt") {
+                txt_count += 1;
+            } else if path.ends_with(".bin") {
+                lfs_entries.insert(path, (size, lfs));
+            }
+        }
+    }
+    assert_eq!(txt_count, 300, "all text files should land on {revision}");
+    for (path, content) in &lfs_files {
+        let (size, lfs) = lfs_entries.get(path).unwrap_or_else(|| panic!("{path} missing on {revision}"));
+        assert_eq!(*size, content.len() as u64, "{path}");
+        let lfs = lfs.as_ref().unwrap_or_else(|| panic!("{path} should be stored as LFS"));
+        assert_eq!(lfs.sha256.as_deref(), Some(sha256_hex(content).as_str()), "{path}");
+    }
+
+    let text = test_repo
+        .download_file_to_bytes()
+        .filename("f7.txt")
+        .revision(revision.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(text.as_ref(), b"content 7");
+
+    if create_pr {
+        let main_files = collect_file_paths(&test_repo).await;
+        assert!(!main_files.iter().any(|p| p.ends_with(".txt") || p.ends_with(".bin")), "main should be untouched");
+    }
+
+    delete_test_repo(&client, &repo_id).await;
+}
+
+#[tokio::test]
+async fn test_upload_folder_multi_commit_with_lfs_files() {
+    upload_folder_with_lfs_files_across_commits(false).await;
+}
+
+#[tokio::test]
+async fn test_upload_folder_multi_commit_with_lfs_files_create_pr() {
+    upload_folder_with_lfs_files_across_commits(true).await;
+}
+
 #[tokio::test]
 async fn test_delete_file() {
     let Some(client) = api() else { return };

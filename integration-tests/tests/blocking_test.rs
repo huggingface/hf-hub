@@ -424,6 +424,34 @@ fn test_sync_upload_folder() {
 }
 
 #[test]
+fn test_sync_upload_operations() {
+    let Some(client) = ci_sync_api() else { return };
+    if !write_enabled() {
+        return;
+    }
+    let repo_id = create_test_repo(&client);
+    let parts: Vec<&str> = repo_id.splitn(2, '/').collect();
+    let test_repo = client.model(parts[0], parts[1]);
+
+    let commit = test_repo
+        .upload_operations()
+        .operations(vec![
+            UploadOperation::bytes("ops/a.txt", b"content a".as_slice()),
+            UploadOperation::bytes("ops/b.txt", b"content b".as_slice()),
+        ])
+        .commit_message("upload operations")
+        .send()
+        .unwrap();
+    assert!(commit.commit_oid.is_some());
+
+    let files = collect_file_paths(&test_repo);
+    assert!(files.contains("ops/a.txt"));
+    assert!(files.contains("ops/b.txt"));
+
+    delete_test_repo(&client, &repo_id);
+}
+
+#[test]
 fn test_sync_branch_operations() {
     let Some(client) = ci_sync_api() else { return };
     if !write_enabled() {
