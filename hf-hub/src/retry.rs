@@ -1,12 +1,11 @@
 use std::future::Future;
 use std::time::Duration;
 
-use reqwest::header::HeaderMap;
 use reqwest::{Error as ReqwestError, Response, StatusCode};
 use tokio_retry::strategy::{ExponentialBackoff, jitter};
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 
-use crate::error::parse_retry_after;
+use crate::error::{parse_rate_limit_wait, parse_retry_after};
 
 pub(crate) const DEFAULT_MAX_ATTEMPTS: usize = 5;
 pub(crate) const DEFAULT_BASE_DELAY: Duration = Duration::from_millis(100);
@@ -96,33 +95,38 @@ fn is_transient(result: &Result<Response, ReqwestError>) -> bool {
     }
 }
 
-/// The wait a 429/503 response asks for, capped at [`MAX_RETRY_AFTER`]. On a 429 an exhausted
-/// Hub `RateLimit` quota takes precedence over `Retry-After`.
-fn retry_after(result: &Result<Response, ReqwestError>) -> Option<Duration> {
-    let resp = result.as_ref().ok()?;
-    let wait = match resp.status() {
-        StatusCode::TOO_MANY_REQUESTS => {
-            parse_rate_limit_reset(resp.headers()).or_else(|| parse_retry_after(resp.headers()))
-        },
+/// The uncapped wait a 429/503 response asks for. On a 429 an exhausted Hub `RateLimit` quota
+/// takes precedence over `Retry-After`.
+fn requested_wait(resp: &Response) -> Option<Duration> {
+    match resp.status() {
+        StatusCode::TOO_MANY_REQUESTS => parse_rate_limit_wait(resp.headers()),
         StatusCode::SERVICE_UNAVAILABLE => parse_retry_after(resp.headers()),
         _ => None,
-    }?;
-    Some(wait.min(MAX_RETRY_AFTER))
+    }
 }
 
-/// Seconds until reset from a Hub `RateLimit: "api";r=0;t=55` header, when no requests remain.
-fn parse_rate_limit_reset(headers: &HeaderMap) -> Option<Duration> {
-    let raw = headers.get("ratelimit")?.to_str().ok()?;
-    let mut remaining = None;
-    let mut reset = None;
-    for param in raw.split(';').skip(1) {
-        match param.trim().split_once('=') {
-            Some(("r", value)) => remaining = value.trim().parse::<u64>().ok(),
-            Some(("t", value)) => reset = value.trim().parse::<u64>().ok(),
-            _ => {},
-        }
+/// How long to sleep before the next attempt: the backoff `delay`, raised to the server-requested
+/// wait capped at [`MAX_RETRY_AFTER`]. `None` when the requested wait is longer than the
+/// `remaining_delays` could cover at that cap, since the remaining attempts would fail anyway.
+fn wait_before_retry(delay: Duration, requested: Option<Duration>, remaining_delays: usize) -> Option<Duration> {
+    let Some(requested) = requested else {
+        return Some(delay);
+    };
+    let budget = MAX_RETRY_AFTER.checked_mul(u32::try_from(remaining_delays).unwrap_or(u32::MAX));
+    if budget.is_some_and(|budget| requested > budget) {
+        return None;
     }
-    (remaining? == 0).then_some(Duration::from_secs(reset?))
+    Some(delay.max(requested.min(MAX_RETRY_AFTER)))
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn sleep(duration: Duration) {
+    tokio::time::sleep(duration).await;
+}
+
+#[cfg(target_family = "wasm")]
+async fn sleep(duration: Duration) {
+    gloo_timers::future::sleep(duration.min(Duration::from_millis(u32::MAX.into()))).await;
 }
 
 fn log_attempt(attempt: usize, transient: bool, result: &Result<Response, ReqwestError>) {
@@ -164,7 +168,7 @@ fn delay_strategy(config: &RetryConfig) -> impl Iterator<Item = Duration> {
 /// Retry the provided async request factory using the given config.
 /// On each attempt the closure is invoked to build a fresh `send()` future.
 /// Between attempts it waits the backoff delay, or longer when a 429/503
-/// carries a `RateLimit` reset or `Retry-After`.
+/// carries a `RateLimit` reset or `Retry-After` (see [`wait_before_retry`]).
 /// Returns the final `Response` (including non-retryable error statuses) or
 /// a final transport error.
 pub(crate) async fn retry<F, Fut>(config: &RetryConfig, mut f: F) -> Result<Response, ReqwestError>
@@ -184,13 +188,37 @@ where
             return result;
         }
 
-        match delays.next() {
-            Some(delay) => tokio::time::sleep(delay.max(retry_after(&result).unwrap_or_default())).await,
-            None => {
-                log_exhausted(config.max_attempts, &result);
-                return result;
-            },
+        let Some(delay) = delays.next() else {
+            log_exhausted(config.max_attempts, &result);
+            return result;
+        };
+        let requested = result.as_ref().ok().and_then(requested_wait);
+        let remaining_delays = config.max_attempts.saturating_sub(attempt);
+        let wait = wait_before_retry(delay, requested, remaining_delays);
+        if let (Ok(resp), Some(requested)) = (&result, requested) {
+            match wait {
+                None => {
+                    warn!(
+                        url = %resp.url(),
+                        status = %resp.status(),
+                        wait_secs = requested.as_secs(),
+                        remaining_delays,
+                        "server-requested wait exceeds retry budget, giving up"
+                    );
+                    return result;
+                },
+                Some(_) if requested > delay => {
+                    warn!(
+                        url = %resp.url(),
+                        status = %resp.status(),
+                        wait_secs = requested.as_secs(),
+                        "waiting for server-requested delay before retrying"
+                    );
+                },
+                Some(_) => {},
+            }
         }
+        sleep(wait.unwrap_or(delay)).await;
 
         attempt += 1;
     }
@@ -198,7 +226,11 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use reqwest::StatusCode;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
 
@@ -232,7 +264,14 @@ mod tests {
 
     #[tokio::test]
     async fn connect_error_is_transient() {
-        let err = reqwest::Client::new().get("http://127.0.0.1:1").send().await.unwrap_err();
+        let err = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get("http://127.0.0.1:1")
+            .send()
+            .await
+            .unwrap_err();
         assert!(err.is_connect(), "expected connect error, got {err:?}");
         assert!(is_transient_reqwest_error(&err));
     }
@@ -259,15 +298,11 @@ mod tests {
         assert!(total < Duration::from_millis(500), "total sleep budget {total:?} exceeds 500ms");
     }
 
-    fn response(status: u16, retry_after: Option<&str>) -> Result<Response, ReqwestError> {
+    fn response(status: u16, retry_after: Option<&str>) -> Response {
         response_with_headers(status, retry_after, None)
     }
 
-    fn response_with_headers(
-        status: u16,
-        retry_after: Option<&str>,
-        rate_limit: Option<&str>,
-    ) -> Result<Response, ReqwestError> {
+    fn response_with_headers(status: u16, retry_after: Option<&str>, rate_limit: Option<&str>) -> Response {
         let mut builder = http::Response::builder().status(status);
         if let Some(value) = retry_after {
             builder = builder.header(reqwest::header::RETRY_AFTER, value);
@@ -275,48 +310,64 @@ mod tests {
         if let Some(value) = rate_limit {
             builder = builder.header("RateLimit", value);
         }
-        Ok(Response::from(builder.body("").unwrap()))
+        Response::from(builder.body("").unwrap())
     }
 
     #[test]
     fn rate_limit_reset_used_on_429() {
         let exhausted = Some("\"api\";r=0;t=55");
-        assert_eq!(retry_after(&response_with_headers(429, None, exhausted)), Some(Duration::from_secs(55)));
-        assert_eq!(retry_after(&response_with_headers(429, Some("3"), exhausted)), Some(Duration::from_secs(55)));
-        assert_eq!(retry_after(&response_with_headers(503, None, exhausted)), None);
+        assert_eq!(requested_wait(&response_with_headers(429, None, exhausted)), Some(Duration::from_secs(55)));
+        assert_eq!(requested_wait(&response_with_headers(429, Some("3"), exhausted)), Some(Duration::from_secs(55)));
+        assert_eq!(requested_wait(&response_with_headers(503, None, exhausted)), None);
     }
 
     #[test]
     fn rate_limit_falls_back_to_retry_after() {
         let remaining = Some("\"api\";r=5;t=55");
-        assert_eq!(retry_after(&response_with_headers(429, Some("3"), remaining)), Some(Duration::from_secs(3)));
-        assert_eq!(retry_after(&response_with_headers(429, Some("3"), Some("garbage"))), Some(Duration::from_secs(3)));
+        assert_eq!(requested_wait(&response_with_headers(429, Some("3"), remaining)), Some(Duration::from_secs(3)));
         assert_eq!(
-            retry_after(&response_with_headers(429, Some("3"), Some("\"api\";r=0"))),
+            requested_wait(&response_with_headers(429, Some("3"), Some("garbage"))),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(
+            requested_wait(&response_with_headers(429, Some("3"), Some("\"api\";r=0"))),
             Some(Duration::from_secs(3))
         );
     }
 
     #[test]
     fn retry_after_applies_to_429_and_503_only() {
-        assert_eq!(retry_after(&response(429, Some("3"))), Some(Duration::from_secs(3)));
-        assert_eq!(retry_after(&response(503, Some("3"))), Some(Duration::from_secs(3)));
-        assert_eq!(retry_after(&response(500, Some("3"))), None);
-        assert_eq!(retry_after(&response(429, None)), None);
+        assert_eq!(requested_wait(&response(429, Some("3"))), Some(Duration::from_secs(3)));
+        assert_eq!(requested_wait(&response(503, Some("3"))), Some(Duration::from_secs(3)));
+        assert_eq!(requested_wait(&response(500, Some("3"))), None);
+        assert_eq!(requested_wait(&response(429, None)), None);
     }
 
     #[test]
-    fn retry_after_is_capped() {
-        assert_eq!(retry_after(&response(429, Some("3600"))), Some(MAX_RETRY_AFTER));
+    fn wait_before_retry_uses_longer_of_backoff_and_requested() {
+        let delay = Duration::from_millis(200);
+        assert_eq!(wait_before_retry(delay, None, 3), Some(delay));
+        assert_eq!(wait_before_retry(delay, Some(Duration::from_millis(50)), 3), Some(delay));
+        assert_eq!(wait_before_retry(delay, Some(Duration::from_secs(3)), 3), Some(Duration::from_secs(3)));
     }
 
-    #[tokio::test]
-    async fn retry_waits_for_retry_after() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    #[test]
+    fn wait_before_retry_is_capped() {
+        let delay = Duration::from_millis(200);
+        assert_eq!(wait_before_retry(delay, Some(MAX_RETRY_AFTER * 3), 3), Some(MAX_RETRY_AFTER));
+    }
 
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    #[test]
+    fn wait_before_retry_gives_up_beyond_budget() {
+        let delay = Duration::from_millis(200);
+        let over_budget = MAX_RETRY_AFTER * 3 + Duration::from_secs(1);
+        assert_eq!(wait_before_retry(delay, Some(over_budget), 3), None);
+        assert_eq!(wait_before_retry(delay, Some(Duration::from_secs(61)), 1), None);
+    }
 
+    /// Serves `first_reply` to the first request and `200 OK` afterwards; returns the URL and a
+    /// counter of requests served.
+    async fn serve_then_ok(first_reply: &'static str) -> (String, Arc<AtomicUsize>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let requests = Arc::new(AtomicUsize::new(0));
@@ -327,15 +378,23 @@ mod tests {
                 let mut buf = [0u8; 4096];
                 let _ = socket.read(&mut buf).await;
                 let reply = if served.fetch_add(1, Ordering::SeqCst) == 0 {
-                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    first_reply
                 } else {
                     "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 };
                 let _ = socket.write_all(reply.as_bytes()).await;
             }
         });
+        (url, requests)
+    }
 
-        let client = reqwest::Client::new();
+    #[tokio::test]
+    async fn retry_waits_for_retry_after() {
+        let (url, requests) = serve_then_ok(
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let config = RetryConfig {
             max_attempts: 3,
             base_delay: Duration::from_millis(1),
@@ -346,5 +405,22 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(requests.load(Ordering::SeqCst), 2);
         assert!(started.elapsed() >= Duration::from_secs(1), "retried before Retry-After elapsed");
+    }
+
+    #[tokio::test]
+    async fn retry_gives_up_when_retry_after_exceeds_budget() {
+        let (url, requests) = serve_then_ok(
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let config = RetryConfig {
+            max_attempts: 3,
+            base_delay: Duration::from_millis(1),
+        };
+        let response = retry(&config, || client.get(&url).send()).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
     }
 }
