@@ -29,10 +29,13 @@ use crate::error::HFResult;
 
 /// LFS metadata attached to a repository file, when the file is stored in Git LFS.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BlobLfsInfo {
     /// Original file size in bytes, when reported by the Hub.
     pub size: Option<u64>,
-    /// SHA-256 object id of the LFS payload.
+    /// SHA-256 object id of the LFS payload. The Hub names this `oid` on `tree` and
+    /// `paths-info` responses.
+    #[serde(alias = "oid")]
     pub sha256: Option<String>,
     /// Size in bytes of the LFS pointer file stored in git.
     pub pointer_size: Option<u64>,
@@ -353,9 +356,17 @@ pub(super) fn extract_commit_hash(response: &reqwest::Response) -> Option<String
 
 pub(crate) fn extract_file_size(response: &reqwest::Response) -> Option<u64> {
     let headers = response.headers();
+    if let Some(linked_size) = headers.get(constants::HEADER_X_LINKED_SIZE) {
+        return linked_size.to_str().ok().and_then(|value| value.parse().ok());
+    }
+
+    // A redirect's Content-Length describes its body, not the target file.
+    if response.status().is_redirection() {
+        return None;
+    }
+
     headers
-        .get(constants::HEADER_X_LINKED_SIZE)
-        .or_else(|| headers.get(reqwest::header::CONTENT_LENGTH))
+        .get(reqwest::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse().ok())
 }
@@ -380,7 +391,48 @@ pub(super) fn matches_any_glob(patterns: &[String], path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{BlobSecurityInfo, CommitInfo, FileMetadataInfo, RepoTreeEntry};
+    use super::{BlobSecurityInfo, CommitInfo, FileMetadataInfo, RepoTreeEntry, extract_file_size};
+
+    fn response_with(status: u16, headers: &[(&str, &str)]) -> reqwest::Response {
+        let mut builder = http::Response::builder().status(status);
+        for (k, v) in headers {
+            builder = builder.header(*k, *v);
+        }
+        reqwest::Response::from(builder.body("").unwrap())
+    }
+
+    #[test]
+    fn extract_file_size_prefers_linked_size() {
+        let resp = response_with(200, &[("x-linked-size", "818"), ("content-length", "341")]);
+        assert_eq!(extract_file_size(&resp), Some(818));
+    }
+
+    #[test]
+    fn extract_file_size_uses_content_length_for_non_redirect() {
+        let resp = response_with(200, &[("content-length", "818")]);
+        assert_eq!(extract_file_size(&resp), Some(818));
+    }
+
+    #[test]
+    fn extract_file_size_ignores_content_length_on_redirect() {
+        // A 307 from the `resolve` endpoint carries a `content-length` for the
+        // redirect body, not the target file. Without `x-linked-size` we must
+        // not trust it, otherwise the post-download size check fails.
+        let resp = response_with(307, &[("content-length", "341")]);
+        assert_eq!(extract_file_size(&resp), None);
+    }
+
+    #[test]
+    fn extract_file_size_trusts_linked_size_on_redirect() {
+        let resp = response_with(307, &[("x-linked-size", "818"), ("content-length", "341")]);
+        assert_eq!(extract_file_size(&resp), Some(818));
+    }
+
+    #[test]
+    fn extract_file_size_does_not_fallback_when_linked_size_is_invalid() {
+        let resp = response_with(200, &[("x-linked-size", "invalid"), ("content-length", "341")]);
+        assert_eq!(extract_file_size(&resp), None);
+    }
 
     #[test]
     fn test_repo_tree_entry_deserialize_file() {
@@ -497,6 +549,24 @@ mod tests {
         assert_eq!(info.commit_url.as_deref(), Some("https://huggingface.co/owner/repo/commit/abc"));
         assert!(info.pr_url.is_none());
         assert!(info.pr_num.is_none());
+    }
+
+    /// The Hub spells the LFS object id `oid` and the pointer size `pointerSize`, so a
+    /// plain snake_case derive silently left both fields `None`.
+    #[test]
+    fn blob_lfs_info_reads_the_hub_field_names() {
+        let entry: RepoTreeEntry = serde_json::from_str(
+            r#"{"type":"file","oid":"blobsha","size":42,
+                "lfs":{"oid":"realsha","size":42,"pointerSize":134},"path":"model.bin"}"#,
+        )
+        .unwrap();
+        let RepoTreeEntry::File { lfs, .. } = entry else {
+            panic!("expected a file entry");
+        };
+        let lfs = lfs.expect("lfs metadata");
+        assert_eq!(lfs.sha256.as_deref(), Some("realsha"));
+        assert_eq!(lfs.pointer_size, Some(134));
+        assert_eq!(lfs.size, Some(42));
     }
 
     #[test]
