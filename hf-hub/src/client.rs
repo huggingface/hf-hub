@@ -458,7 +458,7 @@ impl HFClient {
         }
 
         let retry_after = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            crate::error::parse_retry_after(response.headers())
+            crate::error::parse_rate_limit_wait(response.headers())
         } else {
             None
         };
