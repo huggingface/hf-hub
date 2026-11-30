@@ -983,15 +983,24 @@ impl<T: RepoType> HFRepository<T> {
         #[builder(into)]
         progress: Option<Progress>,
     ) -> HFResult<CommitInfo> {
-        let mut add_operations = Vec::new();
-        collect_files_recursive(
-            &folder_path,
-            &folder_path,
-            path_in_repo.as_deref().unwrap_or(""),
-            &allow_patterns,
-            &ignore_patterns,
-            &mut add_operations,
-        )?;
+        let walk_root = folder_path.clone();
+        let base_repo_path = path_in_repo.clone().unwrap_or_default();
+        let walk_allow = allow_patterns.clone();
+        let walk_ignore = ignore_patterns.clone();
+        let add_operations = tokio::task::spawn_blocking(move || -> HFResult<Vec<CommitOperation>> {
+            let mut operations = Vec::new();
+            collect_files_recursive(
+                &walk_root,
+                &walk_root,
+                &base_repo_path,
+                &walk_allow,
+                &walk_ignore,
+                &mut operations,
+            )?;
+            Ok(operations)
+        })
+        .await
+        .map_err(|e| HFError::Other(format!("Folder walk task failed: {e}")))??;
         Box::pin(self.upload_operations_pipeline(
             Box::pin(futures::stream::iter(add_operations.into_iter().map(Ok))),
             UploadOperationsParams {
