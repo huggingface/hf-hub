@@ -323,21 +323,20 @@ impl<T: RepoType> HFRepository<T> {
             .download_url(self.repo_type.url_prefix(), &repo_path, revision, &params.filename)?;
 
         let headers = self.hf_client.auth_headers();
-        let head_response = retry::retry(self.hf_client.retry_config(), || {
-            self.hf_client.http_client().head(&url).headers(headers.clone()).send()
-        })
-        .await?;
-
-        let head_response = self
-            .hf_client
-            .check_response(
-                head_response,
-                Some(&repo_path),
-                crate::error::NotFoundContext::Entry {
-                    path: params.filename.clone(),
-                },
-            )
-            .await?;
+        let head_response = self.hf_client.head_with_relative_redirects(&url, &headers).await?;
+        let head_response = if head_response.status().is_redirection() {
+            head_response
+        } else {
+            self.hf_client
+                .check_response(
+                    head_response,
+                    Some(&repo_path),
+                    crate::error::NotFoundContext::Entry {
+                        path: params.filename.clone(),
+                    },
+                )
+                .await?
+        };
 
         let file_size = extract_file_size(&head_response).unwrap_or(0);
         let has_xet_hash = head_response.headers().get(constants::HEADER_X_XET_HASH).is_some();
@@ -698,6 +697,16 @@ impl<T: RepoType> HFRepository<T> {
             self.hf_client.http_client().get(&url).headers(dl_headers.clone()).send()
         })
         .await?;
+        let response = self
+            .hf_client
+            .check_response(
+                response,
+                Some(&repo_path),
+                crate::error::NotFoundContext::Entry {
+                    path: params.filename.clone(),
+                },
+            )
+            .await?;
         stream_response_to_file_with_progress(
             response,
             &incomplete_path,
@@ -1573,6 +1582,37 @@ mod tests {
         assert!(!sandbox.path().join("escape.txt").exists());
     }
 
+    #[tokio::test]
+    async fn cache_download_does_not_store_failed_get_body() {
+        let redirect = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {{endpoint}}/cdn/model.bin\r\nX-Repo-Commit: {TEST_COMMIT}\r\nX-Linked-Etag: \"{TEST_ETAG}\"\r\nX-Linked-Size: 10\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let (hub, server) = mock_hub(&[
+            ("HEAD /owner/repo/resolve/main/model.bin HTTP/1.1", &redirect),
+            ("GET /owner/repo/resolve/main/model.bin HTTP/1.1", &redirect),
+            (
+                "GET /cdn/model.bin HTTP/1.1",
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 13\r\nConnection: close\r\n\r\nAccess Denied",
+            ),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let client = HFClientBuilder::new()
+            .endpoint(hub.endpoint())
+            .cache_dir(dir.path())
+            .retry_max_attempts(0)
+            .build()
+            .unwrap();
+
+        let result = client.model("owner", "repo").download_file().filename("model.bin").send().await;
+        server.abort();
+
+        assert!(matches!(result, Err(HFError::Forbidden { .. })), "unexpected result: {result:?}");
+        let repo_folder = "models--owner--repo";
+        assert!(!cache::blob_path(dir.path(), repo_folder, TEST_ETAG).exists());
+        assert!(!cache::snapshot_path(dir.path(), repo_folder, TEST_COMMIT, "model.bin").exists());
+    }
+
     async fn start_metadata_server(get_count: Arc<AtomicUsize>) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1694,6 +1734,37 @@ mod tests {
         server.abort();
         assert!(
             matches!(result, Err(HFError::AuthRequired { context }) if context.url.ends_with("/xet-read-token/main"))
+        );
+    }
+
+    #[tokio::test]
+    async fn local_dir_download_requests_xet_token_after_metadata_redirect() {
+        let xet_redirect = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {{endpoint}}/cdn\r\nX-Repo-Commit: {TEST_COMMIT}\r\nX-Linked-Etag: \"{TEST_ETAG}\"\r\nX-Xet-Hash: abc123\r\nX-Linked-Size: 2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let (client, server) = mock_hub(&[
+            ("HEAD /owner/repo/resolve/main/model.bin HTTP/1.1", &xet_redirect),
+            ("GET /owner/repo/resolve/main/model.bin HTTP/1.1", &xet_redirect),
+            ("HEAD /cdn HTTP/1.1", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n"),
+            ("GET /cdn HTTP/1.1", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"),
+            (
+                "GET /api/models/owner/repo/xet-read-token/main HTTP/1.1",
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let result = client
+            .model("owner", "repo")
+            .download_file()
+            .filename("model.bin")
+            .local_dir(dir.path())
+            .send()
+            .await;
+        server.abort();
+        assert!(
+            matches!(result, Err(HFError::AuthRequired { ref context }) if context.url.ends_with("/xet-read-token/main")),
+            "unexpected result: {result:?}"
         );
     }
 
