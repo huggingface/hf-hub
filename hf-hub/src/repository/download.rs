@@ -91,6 +91,35 @@ struct SnapshotDownloadParams {
     progress: Option<Progress>,
 }
 
+/// Reject a repo file path that would resolve outside the directory it is joined onto.
+///
+/// Download destinations are built with `dir.join(filename)`, where `dir` is the caller's
+/// `local_dir` or the cache snapshot folder and `filename` comes from the caller or from the
+/// repo's file listing. `Path::join` follows `..` and replaces the base entirely when given an
+/// absolute, root-relative, drive or UNC path. Same rules as the Python client's
+/// `_validate_relative_filename`, applied under both POSIX and Windows path rules on every
+/// platform, so a tree written on Linux is still safe to read on Windows.
+#[cfg(not(target_family = "wasm"))]
+fn ensure_relative_repo_path(filename: &str) -> Result<(), String> {
+    let normalized = filename.replace('\\', "/");
+    if normalized.split('/').any(|segment| segment == "..") {
+        return Err(format!("file path {filename:?} must not contain a '..' segment"));
+    }
+    let anchored = filename.starts_with(['/', '\\'])
+        || filename
+            .split('/')
+            .any(|part| part.starts_with('\\') || part.chars().nth(1) == Some(':'));
+    if anchored {
+        return Err(format!(
+            "file path {filename:?} must be relative to the repository root (no absolute, drive or UNC path)"
+        ));
+    }
+    if normalized.split('/').all(|segment| segment.is_empty() || segment == ".") {
+        return Err(format!("file path {filename:?} does not name a file"));
+    }
+    Ok(())
+}
+
 impl<T: RepoType> HFRepository<T> {
     #[cfg(not(target_family = "wasm"))]
     async fn download_file_impl(&self, params: DownloadFileParams) -> HFResult<PathBuf> {
@@ -103,7 +132,18 @@ impl<T: RepoType> HFRepository<T> {
 
     #[cfg(not(target_family = "wasm"))]
     async fn download_file_inner(&self, params: &DownloadFileParams) -> HFResult<PathBuf> {
-        if params.local_dir.is_some() {
+        ensure_relative_repo_path(&params.filename).map_err(HFError::InvalidParameter)?;
+        if let Some(local_dir) = &params.local_dir {
+            if params.local_files_only {
+                let dest_path = local_dir.join(&params.filename);
+                return if dest_path.is_file() {
+                    Ok(dest_path)
+                } else {
+                    Err(HFError::LocalEntryNotFound {
+                        path: params.filename.clone(),
+                    })
+                };
+            }
             self.download_file_to_local_dir(params).await
         } else {
             if !self.hf_client.cache_enabled() {
@@ -285,21 +325,20 @@ impl<T: RepoType> HFRepository<T> {
             .download_url(self.repo_type.url_prefix(), &repo_path, revision, &params.filename)?;
 
         let headers = self.hf_client.auth_headers();
-        let head_response = retry::retry(self.hf_client.retry_config(), || {
-            self.hf_client.http_client().head(&url).headers(headers.clone()).send()
-        })
-        .await?;
-
-        let head_response = self
-            .hf_client
-            .check_response(
-                head_response,
-                Some(&repo_path),
-                crate::error::NotFoundContext::Entry {
-                    path: params.filename.clone(),
-                },
-            )
-            .await?;
+        let head_response = self.hf_client.head_with_relative_redirects(&url, &headers).await?;
+        let head_response = if head_response.status().is_redirection() {
+            head_response
+        } else {
+            self.hf_client
+                .check_response(
+                    head_response,
+                    Some(&repo_path),
+                    crate::error::NotFoundContext::Entry {
+                        path: params.filename.clone(),
+                    },
+                )
+                .await?
+        };
 
         let has_xet_hash = head_response.headers().get(constants::HEADER_X_XET_HASH).is_some();
         let file_size = if has_xet_hash {
@@ -668,6 +707,16 @@ impl<T: RepoType> HFRepository<T> {
             self.hf_client.http_client().get(&url).headers(dl_headers.clone()).send()
         })
         .await?;
+        let response = self
+            .hf_client
+            .check_response(
+                response,
+                Some(&repo_path),
+                crate::error::NotFoundContext::Entry {
+                    path: params.filename.clone(),
+                },
+            )
+            .await?;
         stream_response_to_file_with_progress(
             response,
             &incomplete_path,
@@ -779,6 +828,11 @@ impl<T: RepoType> HFRepository<T> {
         let mut filenames = self
             .list_filtered_files(&commit_hash, params.allow_patterns.as_ref(), params.ignore_patterns.as_ref())
             .await?;
+        // The listing comes from the server: a path that would land outside `local_dir` or the
+        // snapshot folder fails the whole snapshot before anything is written.
+        for filename in &filenames {
+            ensure_relative_repo_path(filename).map_err(HFError::malformed_response)?;
+        }
 
         let total_files = filenames.len();
         let force = params.force_download;
@@ -1442,6 +1496,137 @@ mod tests {
         assert_eq!(get_count.load(Ordering::Relaxed), 1);
     }
 
+    #[test]
+    fn relative_repo_paths_are_accepted() {
+        for path in [
+            "config.json",
+            "onnx/model.onnx",
+            "a/b/c/weights.safetensors",
+            "./config.json",
+            "dir/./file",
+            "dir/..hidden/file..txt",
+            "weights:v2/model.bin",
+            ":leading-colon.txt",
+        ] {
+            assert!(super::ensure_relative_repo_path(path).is_ok(), "{path}");
+        }
+    }
+
+    #[test]
+    fn paths_that_leave_the_target_directory_are_rejected() {
+        for path in [
+            "",
+            ".",
+            "..",
+            "../escape.txt",
+            "a/../../escape.txt",
+            "a/..",
+            "/etc/passwd",
+        ] {
+            assert!(super::ensure_relative_repo_path(path).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn windows_style_paths_are_rejected_on_every_platform() {
+        for path in [
+            r"..\escape.txt",
+            r"a\..\..\escape.txt",
+            r"C:\escape.txt",
+            "C:escape.txt",
+            "a/C:escape.txt",
+            "1:escape.txt",
+            "::escape.txt",
+            "\u{e9}:escape.txt",
+            r"\escape.txt",
+            r"\server\share\x",
+            r"a/\server\share\x",
+        ] {
+            assert!(super::ensure_relative_repo_path(path).is_err(), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn download_file_rejects_traversal_before_any_request() {
+        // No routes: a request would get a 404, so an InvalidParameter proves nothing was fetched.
+        let (client, server) = mock_hub(&[]).await;
+        let sandbox = tempfile::tempdir().unwrap();
+        let local_dir = sandbox.path().join("local_dir");
+        let result = client
+            .model("owner", "repo")
+            .download_file()
+            .filename("../escape.txt")
+            .local_dir(local_dir.clone())
+            .send()
+            .await;
+        server.abort();
+
+        assert!(
+            matches!(&result, Err(HFError::InvalidParameter(msg)) if msg.contains("../escape.txt")),
+            "{result:?}"
+        );
+        assert!(!sandbox.path().join("escape.txt").exists());
+        assert!(!local_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn snapshot_download_rejects_traversal_in_the_repo_listing() {
+        let listing = r#"[{"type":"file","oid":"x","size":3,"path":"config.json"},{"type":"file","oid":"y","size":3,"path":"../escape.txt"}]"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{listing}",
+            listing.len()
+        );
+        let request = format!("GET /api/models/owner/repo/tree/{TEST_COMMIT}?recursive=true HTTP/1.1");
+        let (client, server) = mock_hub(&[(request.as_str(), response.as_str())]).await;
+        let sandbox = tempfile::tempdir().unwrap();
+        let local_dir = sandbox.path().join("local_dir");
+        let result = client
+            .model("owner", "repo")
+            .snapshot_download()
+            .revision(TEST_COMMIT)
+            .local_dir(local_dir.clone())
+            .send()
+            .await;
+        server.abort();
+
+        assert!(
+            matches!(&result, Err(HFError::MalformedResponse { what, .. }) if what.contains("../escape.txt")),
+            "{result:?}"
+        );
+        assert!(!sandbox.path().join("escape.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn cache_download_does_not_store_failed_get_body() {
+        let redirect = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {{endpoint}}/cdn/model.bin\r\nX-Repo-Commit: {TEST_COMMIT}\r\nX-Linked-Etag: \"{TEST_ETAG}\"\r\nX-Linked-Size: 10\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let (hub, server) = mock_hub(&[
+            ("HEAD /owner/repo/resolve/main/model.bin HTTP/1.1", &redirect),
+            ("GET /owner/repo/resolve/main/model.bin HTTP/1.1", &redirect),
+            (
+                "GET /cdn/model.bin HTTP/1.1",
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 13\r\nConnection: close\r\n\r\nAccess Denied",
+            ),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let client = HFClientBuilder::new()
+            .endpoint(hub.endpoint())
+            .cache_dir(dir.path())
+            .retry_max_attempts(0)
+            .build()
+            .unwrap();
+
+        let result = client.model("owner", "repo").download_file().filename("model.bin").send().await;
+        server.abort();
+
+        assert!(matches!(result, Err(HFError::Forbidden { .. })), "unexpected result: {result:?}");
+        let repo_folder = "models--owner--repo";
+        assert!(!cache::blob_path(dir.path(), repo_folder, TEST_ETAG).exists());
+        assert!(!cache::snapshot_path(dir.path(), repo_folder, TEST_COMMIT, "model.bin").exists());
+    }
+
     async fn start_metadata_server(get_count: Arc<AtomicUsize>) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1564,6 +1749,64 @@ mod tests {
         assert!(
             matches!(result, Err(HFError::AuthRequired { context }) if context.url.ends_with("/xet-read-token/main"))
         );
+    }
+
+    #[tokio::test]
+    async fn local_dir_download_requests_xet_token_after_metadata_redirect() {
+        let xet_redirect = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {{endpoint}}/cdn\r\nX-Repo-Commit: {TEST_COMMIT}\r\nX-Linked-Etag: \"{TEST_ETAG}\"\r\nX-Xet-Hash: abc123\r\nX-Linked-Size: 2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let (client, server) = mock_hub(&[
+            ("HEAD /owner/repo/resolve/main/model.bin HTTP/1.1", &xet_redirect),
+            ("GET /owner/repo/resolve/main/model.bin HTTP/1.1", &xet_redirect),
+            ("HEAD /cdn HTTP/1.1", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n"),
+            ("GET /cdn HTTP/1.1", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"),
+            (
+                "GET /api/models/owner/repo/xet-read-token/main HTTP/1.1",
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let result = client
+            .model("owner", "repo")
+            .download_file()
+            .filename("model.bin")
+            .local_dir(dir.path())
+            .send()
+            .await;
+        server.abort();
+        assert!(
+            matches!(result, Err(HFError::AuthRequired { ref context }) if context.url.ends_with("/xet-read-token/main")),
+            "unexpected result: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_dir_download_with_local_files_only_skips_network() {
+        let (client, server) = mock_hub(&[]).await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), b"{}").unwrap();
+        let repo = client.model("owner", "repo");
+
+        let hit = repo
+            .download_file()
+            .filename("config.json")
+            .local_dir(dir.path())
+            .local_files_only(true)
+            .send()
+            .await;
+        let miss = repo
+            .download_file()
+            .filename("missing.json")
+            .local_dir(dir.path())
+            .local_files_only(true)
+            .send()
+            .await;
+        server.abort();
+
+        assert_eq!(hit.unwrap(), dir.path().join("config.json"));
+        assert!(matches!(miss, Err(HFError::LocalEntryNotFound { .. })), "unexpected result: {miss:?}");
     }
 
     #[tokio::test]
