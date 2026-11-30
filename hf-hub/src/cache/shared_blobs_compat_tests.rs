@@ -324,3 +324,70 @@ async fn scan_counts_payload_once_when_pointer_skips_repo_link() {
 
     assert_eq!(info.size_on_disk, 10 + 7 + 3);
 }
+
+#[test]
+fn deleting_last_revision_unlinks_store_links_sweeps_payloads_and_removes_repo() {
+    const REPO_C: &str = "models--o--c";
+    const ONLY_C_HASH: &str = "0a44444444444444444444444444444444444444444444444444444444444444";
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path();
+    write_python_shared_cache(cache);
+    write_store_entry(cache, ONLY_C_HASH, b"hello", &["models--o--c/blobs/e_c"]);
+    std::fs::write(manifest(cache, ORPHAN_HASH), "models--o--c/blobs/e_unused\n").unwrap();
+    link_repo_blob(cache, REPO_C, "e_c", ONLY_C_HASH);
+    link_repo_blob(cache, REPO_C, "e_unused", ORPHAN_HASH);
+    link_snapshot_file(cache, REPO_C, "c5", "c.bin", "e_c");
+
+    let plan = delete::plan(cache, REPO_C, "c5").unwrap();
+    assert_eq!(plan.doomed_etags, ["e_c", "e_unused"]);
+    let outcome = delete::apply(plan).unwrap();
+
+    assert!(outcome.repo_removed);
+    assert_eq!(outcome.freed, 5 + 3);
+    assert!(std::fs::symlink_metadata(cache.join(REPO_C)).is_err());
+    for hash in [ONLY_C_HASH, ORPHAN_HASH] {
+        assert!(!store_entry(cache, hash).exists());
+        assert!(!manifest(cache, hash).exists());
+    }
+}
+
+#[test]
+fn deleting_last_revision_keeps_payload_another_repo_references() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path();
+    write_python_shared_cache(cache);
+
+    let first = delete::apply(delete::plan(cache, REPO_A, "c0").unwrap()).unwrap();
+    assert_eq!(first.freed, 0);
+    assert!(!first.repo_removed);
+
+    let plan = delete::plan(cache, REPO_A, "c1").unwrap();
+    assert_eq!(plan.doomed_etags, ["e_only_a", "e_shared"]);
+    let outcome = delete::apply(plan).unwrap();
+
+    assert!(outcome.repo_removed);
+    assert_eq!(outcome.freed, 7, "the shared payload is still used by REPO_B");
+    assert!(std::fs::symlink_metadata(cache.join(REPO_A)).is_err());
+    assert!(!store_entry(cache, ONLY_A_HASH).exists());
+    assert_eq!(std::fs::read(store_entry(cache, SHARED_HASH)).unwrap(), b"0123456789");
+    assert_eq!(std::fs::read_to_string(manifest(cache, SHARED_HASH)).unwrap(), "models--o--b/blobs/e_shared\n");
+}
+
+#[test]
+fn deleting_last_revision_unlinks_store_links_but_keeps_repo_with_regular_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path();
+    write_python_shared_cache(cache);
+    let blobs_b = cache.join(REPO_B).join("blobs");
+    std::fs::write(blobs_b.join("e_regular"), b"data").unwrap();
+    std::fs::write(blobs_b.join("e_new.incomplete"), b"partial").unwrap();
+
+    let outcome = delete::apply(delete::plan(cache, REPO_B, "c2").unwrap()).unwrap();
+
+    assert!(!outcome.repo_removed);
+    assert_eq!(outcome.freed, 0);
+    assert!(std::fs::symlink_metadata(blobs_b.join("e_shared")).is_err());
+    assert!(blobs_b.join("e_regular").exists());
+    assert!(blobs_b.join("e_new.incomplete").exists());
+    assert!(store_entry(cache, SHARED_HASH).exists());
+}
