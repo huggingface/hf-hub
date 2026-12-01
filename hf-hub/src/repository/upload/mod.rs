@@ -691,6 +691,39 @@ async fn prepare_source(source: &AddSource) -> HFResult<(u64, Vec<u8>, String)> 
     }
 }
 
+/// Size and preupload sample of a source, reading only its first [`PREUPLOAD_SAMPLE_SIZE`] bytes.
+#[cfg(not(target_family = "wasm"))]
+async fn prepare_sample(source: &AddSource) -> HFResult<(u64, Vec<u8>)> {
+    match source {
+        AddSource::Bytes(bytes) => Ok((bytes.len() as u64, bytes[..bytes.len().min(PREUPLOAD_SAMPLE_SIZE)].to_vec())),
+        AddSource::Stream(s) => {
+            let mut stream = s.open();
+            let mut sample = Vec::with_capacity(PREUPLOAD_SAMPLE_SIZE);
+            while sample.len() < PREUPLOAD_SAMPLE_SIZE {
+                let Some(chunk) = stream.next().await else {
+                    break;
+                };
+                let chunk = chunk?;
+                let take = (PREUPLOAD_SAMPLE_SIZE - sample.len()).min(chunk.len());
+                sample.extend_from_slice(&chunk[..take]);
+            }
+            Ok((s.size(), sample))
+        },
+        AddSource::File(path) => {
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || -> HFResult<(u64, Vec<u8>)> {
+                let file = std::fs::File::open(&path)?;
+                let size = file.metadata()?.len();
+                let mut sample = Vec::with_capacity(PREUPLOAD_SAMPLE_SIZE);
+                file.take(PREUPLOAD_SAMPLE_SIZE as u64).read_to_end(&mut sample)?;
+                Ok((size, sample))
+            })
+            .await
+            .map_err(|e| HFError::Other(format!("preupload sample task failed: {e}")))?
+        },
+    }
+}
+
 /// Git blob SHA-1 of a source (`sha1("blob {size}\0" + content)`), the oid the Hub reports for regular files.
 #[cfg(not(target_family = "wasm"))]
 async fn git_blob_sha1(source: &AddSource, size: u64) -> HFResult<String> {
@@ -903,16 +936,18 @@ impl<T: RepoType> HFRepository<T> {
     ///
     /// Operations are pulled from `operations` incrementally, so the full set never has to be known
     /// (or held in memory) upfront. They are classified in chunks and grouped into sequential commits whose
-    /// size adapts to how fast the Hub accepts them, with LFS content for the next commit uploading while
-    /// the current one is created. Each commit reports [`UploadEvent::CommitCompleted`], and the
+    /// size adapts to how fast the Hub accepts them, with the next batches' LFS content uploading while
+    /// the current one is committed. Each commit reports [`UploadEvent::CommitCompleted`], and the
     /// returned [`CommitInfo`] describes the last one. Because totals are discovered as the stream is
     /// consumed, [`UploadEvent::Start`] reports zero and `total_bytes` in [`UploadEvent::Progress`] grows
     /// as operations are read.
     ///
     /// Each `path_in_repo` may start with `/` or `./` (stripped); a path containing a `.` or `..`
-    /// segment or inside a `.git` folder fails with [`crate::HFError::InvalidParameter`] when it is read
-    /// from the stream. Files whose content already matches the remote, or that the Hub reports as
-    /// ignored, are skipped. `delete_patterns` are matched against full repository paths; see
+    /// segment or inside a `.git` or `.cache` folder fails with [`crate::HFError::InvalidParameter`] when it is
+    /// read from the stream. Files whose content already matches the remote, or that the Hub reports as
+    /// ignored, are skipped and reported through [`UploadEvent::FilesSkipped`]; unchanged LFS files are
+    /// recognised once xet has hashed them (their content is deduplicated, so little is transferred).
+    /// `delete_patterns` are matched against full repository paths; see
     /// [`HFRepository::upload_folder`] for when deletes are committed and for `create_pr` and resume
     /// semantics, which are identical.
     ///
@@ -979,16 +1014,17 @@ impl<T: RepoType> HFRepository<T> {
     /// Upload a local folder to a repository.
     ///
     /// The folder is walked on the blocking thread pool in chunks pulled by the same pipeline as
-    /// [`HFRepository::upload_operations`], so hashing, uploading and committing start before the walk finishes.
+    /// [`HFRepository::upload_operations`], so uploading and committing start before the walk finishes.
     /// A small folder lands as a single commit; a large one is split across several sequential commits whose size
-    /// adapts to how fast the Hub accepts them (mirroring `huggingface_hub`), with LFS content for the next commit
-    /// uploading while the current one is created. Each commit reports [`UploadEvent::CommitCompleted`], and the
+    /// adapts to how fast the Hub accepts them (mirroring `huggingface_hub`), with the next batches' LFS content
+    /// uploading while the current one is committed. Each commit reports [`UploadEvent::CommitCompleted`], and the
     /// returned [`CommitInfo`] describes the last one.
     ///
     /// Later commits are titled `"{commit_message} (part N)"`. `parent_commit`, if set, only guards the
     /// first commit. Files whose content already matches the remote, or that the Hub reports as ignored,
-    /// are skipped; a batch left empty makes no commit. When nothing is uploaded or deleted, no commit is
-    /// made (and no pull request opened) and the returned [`CommitInfo`] describes the revision's current head.
+    /// are skipped and reported through [`UploadEvent::FilesSkipped`]; a batch left empty makes no commit. When nothing
+    /// is uploaded or deleted, no commit is made (and no pull request opened) and the returned [`CommitInfo`]
+    /// describes the revision's current head.
     ///
     /// Deletes requested through `delete_patterns` are committed with the final batch (or alone, when
     /// nothing else changed), never with an earlier one, and skip every path uploaded by this call and

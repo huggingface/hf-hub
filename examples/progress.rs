@@ -84,6 +84,9 @@ impl ProgressHandler for PrintProgressHandler {
                 UploadEvent::PullRequestOpened { pr_num, pr_url } => {
                     println!("  Opened pull request #{pr_num}: {pr_url}");
                 },
+                UploadEvent::FilesSkipped { unchanged, ignored } => {
+                    println!("  Skipped {unchanged} unchanged and {ignored} ignored files");
+                },
                 UploadEvent::Committing => {
                     println!("  Phase: committing");
                 },

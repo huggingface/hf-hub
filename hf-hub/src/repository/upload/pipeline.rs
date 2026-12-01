@@ -1,10 +1,12 @@
 //! Streamed multi-commit pipeline backing [`HFRepository::upload_operations`] and
 //! [`HFRepository::upload_folder`].
 //!
-//! Mirrors `huggingface_hub`'s upload pipeline: add operations are pulled from a stream,
-//! classified via the `preupload` endpoint in chunks, and grouped into adaptively-sized batches. A coordinator uploads
-//! each batch's LFS content via xet while a committer commits the previous batch, so transfer and commit
-//! round-trips overlap. Files the Hub reports as unchanged or ignored are dropped before committing. A small
+//! Mirrors `huggingface_hub`'s upload pipeline: add operations are pulled from a stream, classified via
+//! the `preupload` endpoint in chunks (sending only each file's size and first 512 bytes), and grouped into
+//! adaptively-sized batches. Sealing a batch starts its LFS files' xet upload in the background, so the
+//! coordinator classifies and uploads the next batch while a committer waits for the previous one and
+//! commits it. xet computes each LFS file's sha256 while chunking (one read per file); files whose content
+//! matches the remote, and files the Hub ignores, are dropped before committing. A small
 //! folder lands as a single commit; a large one as several commits. Remote deletes ride the final commit, so
 //! an upload that fails midway never deletes anything (`huggingface_hub` instead sends them with the first
 //! commit). With `create_pr`, the pull request is opened right
@@ -14,17 +16,18 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures::channel::mpsc;
 use futures::{FutureExt, SinkExt, Stream, StreamExt, TryStreamExt};
 use globset::GlobSet;
 use serde::Deserialize;
+use xet::xet_session::XetFileInfo;
 
 use super::walk::compile_patterns;
 use super::{
-    CreateCommitParams, PreuploadFileInfo, UploadOperationsParams, git_blob_sha1, prepare_source, uploaded_gitignore,
+    CreateCommitParams, PreuploadFileInfo, UploadOperationsParams, git_blob_sha1, prepare_sample, uploaded_gitignore,
 };
 use crate::constants;
 use crate::error::{HFError, HFResult, NotFoundContext};
@@ -42,8 +45,8 @@ const DEFAULT_PULL_REQUEST_DESCRIPTION: &str =
     "Pull Request opened with the [hf-hub Rust library](https://docs.rs/hf-hub)";
 /// Folders no upload may write into, like `huggingface_hub`'s `FORBIDDEN_FOLDERS`.
 const FORBIDDEN_FOLDERS: [&str; 2] = [".git", ".cache"];
-/// Files of a preupload chunk hashed at once.
-const HASH_CONCURRENCY: usize = 8;
+/// Files of a preupload chunk sampled at once.
+const SAMPLE_CONCURRENCY: usize = 8;
 /// Files-per-commit ladder; grows after fast full commits, shrinks after slow or failed ones.
 const COMMIT_SIZE_SCALE: [usize; 10] = [20, 50, 75, 100, 125, 200, 250, 400, 600, 1000];
 const INITIAL_COMMIT_SIZE_INDEX: usize = 6;
@@ -93,7 +96,8 @@ struct PreparedAdd {
     path_in_repo: String,
     source: AddSource,
     size: u64,
-    sha256: String,
+    /// Remote sha256 of an LFS file being replaced, compared once xet reports the local one.
+    remote_oid: Option<String>,
     lfs: bool,
 }
 
@@ -207,15 +211,30 @@ struct CreatedDiscussion {
     num: u64,
 }
 
-/// Rebases per-batch xet `Progress` events onto the whole upload's totals. `total_bytes` grows as
-/// operations are pulled from the stream. Lifecycle events from the inner per-batch calls are
-/// dropped; the pipeline emits those once.
+/// Rebases the xet `Progress` events of concurrently uploading batches onto the whole upload's
+/// totals. `total_bytes` grows as operations are pulled from the stream. Lifecycle events from the
+/// inner per-batch calls are dropped; the pipeline emits those once.
 struct AggregatingProgress {
     inner: Progress,
     total_bytes: AtomicU64,
-    completed_base: AtomicU64,
-    transfer_base: AtomicU64,
-    batch_transfer_completed: AtomicU64,
+    batches: Mutex<BatchTotals>,
+}
+
+#[derive(Default)]
+struct BatchTotals {
+    completed_base: u64,
+    transfer_base: u64,
+    next_id: u64,
+    active: HashMap<u64, BatchSnapshot>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct BatchSnapshot {
+    bytes_completed: u64,
+    bytes_per_sec: Option<f64>,
+    transfer_bytes_completed: u64,
+    transfer_bytes: u64,
+    transfer_bytes_per_sec: Option<f64>,
 }
 
 impl AggregatingProgress {
@@ -223,9 +242,7 @@ impl AggregatingProgress {
         Self {
             inner,
             total_bytes: AtomicU64::new(0),
-            completed_base: AtomicU64::new(0),
-            transfer_base: AtomicU64::new(0),
-            batch_transfer_completed: AtomicU64::new(0),
+            batches: Mutex::default(),
         }
     }
 
@@ -233,14 +250,78 @@ impl AggregatingProgress {
         self.total_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
-    fn finish_batch(&self, batch_content_bytes: u64) {
-        self.completed_base.fetch_add(batch_content_bytes, Ordering::Relaxed);
-        let transferred = self.batch_transfer_completed.swap(0, Ordering::Relaxed);
-        self.transfer_base.fetch_add(transferred, Ordering::Relaxed);
+    /// Registers an uploading batch and returns its id and the handler for its xet progress.
+    fn start_batch(self: &Arc<Self>) -> (u64, Arc<BatchProgress>) {
+        let mut batches = self.batches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = batches.next_id;
+        batches.next_id += 1;
+        batches.active.insert(id, BatchSnapshot::default());
+        (
+            id,
+            Arc::new(BatchProgress {
+                aggregator: self.clone(),
+                id,
+            }),
+        )
+    }
+
+    /// Folds a batch's `content_bytes` (and, for an uploading batch, its transferred bytes) into the base.
+    fn finish_batch(&self, id: Option<u64>, content_bytes: u64) {
+        let mut batches = self.batches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(snapshot) = id.and_then(|id| batches.active.remove(&id)) {
+            batches.transfer_base += snapshot.transfer_bytes_completed;
+        }
+        batches.completed_base += content_bytes;
+    }
+
+    fn record(&self, id: u64, snapshot: BatchSnapshot, files: &[crate::progress::FileProgress]) {
+        let event = {
+            let mut batches = self.batches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(slot) = batches.active.get_mut(&id) else {
+                return;
+            };
+            *slot = snapshot;
+            let mut totals = BatchSnapshot {
+                bytes_completed: batches.completed_base,
+                transfer_bytes_completed: batches.transfer_base,
+                transfer_bytes: batches.transfer_base,
+                ..BatchSnapshot::default()
+            };
+            for active in batches.active.values() {
+                totals.bytes_completed += active.bytes_completed;
+                totals.transfer_bytes_completed += active.transfer_bytes_completed;
+                totals.transfer_bytes += active.transfer_bytes;
+                totals.bytes_per_sec = sum_rates(totals.bytes_per_sec, active.bytes_per_sec);
+                totals.transfer_bytes_per_sec = sum_rates(totals.transfer_bytes_per_sec, active.transfer_bytes_per_sec);
+            }
+            UploadEvent::Progress {
+                bytes_completed: totals.bytes_completed,
+                total_bytes: self.total_bytes.load(Ordering::Relaxed),
+                bytes_per_sec: totals.bytes_per_sec,
+                transfer_bytes_completed: totals.transfer_bytes_completed,
+                transfer_bytes: totals.transfer_bytes,
+                transfer_bytes_per_sec: totals.transfer_bytes_per_sec,
+                files: files.to_vec(),
+            }
+        };
+        self.inner.on_progress(&ProgressEvent::Upload(event));
     }
 }
 
-impl ProgressHandler for AggregatingProgress {
+fn sum_rates(total: Option<f64>, rate: Option<f64>) -> Option<f64> {
+    match (total, rate) {
+        (Some(total), Some(rate)) => Some(total + rate),
+        (total, rate) => total.or(rate),
+    }
+}
+
+/// Progress handler for one batch's xet upload, forwarding into the upload-wide aggregate.
+struct BatchProgress {
+    aggregator: Arc<AggregatingProgress>,
+    id: u64,
+}
+
+impl ProgressHandler for BatchProgress {
     fn on_progress(&self, event: &ProgressEvent) {
         match event {
             ProgressEvent::Upload(UploadEvent::Progress {
@@ -251,31 +332,60 @@ impl ProgressHandler for AggregatingProgress {
                 transfer_bytes_per_sec,
                 files,
                 ..
-            }) => {
-                self.batch_transfer_completed
-                    .store(*transfer_bytes_completed, Ordering::Relaxed);
-                let transfer_base = self.transfer_base.load(Ordering::Relaxed);
-                self.inner.on_progress(&ProgressEvent::Upload(UploadEvent::Progress {
-                    bytes_completed: self.completed_base.load(Ordering::Relaxed) + bytes_completed,
-                    total_bytes: self.total_bytes.load(Ordering::Relaxed),
+            }) => self.aggregator.record(
+                self.id,
+                BatchSnapshot {
+                    bytes_completed: *bytes_completed,
                     bytes_per_sec: *bytes_per_sec,
-                    transfer_bytes_completed: transfer_base + transfer_bytes_completed,
-                    transfer_bytes: transfer_base + transfer_bytes,
+                    transfer_bytes_completed: *transfer_bytes_completed,
+                    transfer_bytes: *transfer_bytes,
                     transfer_bytes_per_sec: *transfer_bytes_per_sec,
-                    files: files.clone(),
-                }));
-            },
+                },
+                files,
+            ),
             ProgressEvent::Upload(_) => {},
-            ProgressEvent::Download(_) => self.inner.on_progress(event),
+            ProgressEvent::Download(_) => self.aggregator.inner.on_progress(event),
         }
     }
 }
 
-/// A batch whose LFS content is uploaded and is ready to commit.
+/// An LFS file of a batch whose xet upload is in flight.
+struct PendingLfs {
+    path_in_repo: String,
+    size: u64,
+    remote_oid: Option<String>,
+}
+
+/// A batch's xet upload, running in the background from the moment the batch is sealed. Aborted when
+/// dropped, so a failed upload stops the batches still uploading behind it.
+struct UploadTask(tokio::task::JoinHandle<HFResult<Vec<XetFileInfo>>>);
+
+impl Drop for UploadTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl UploadTask {
+    async fn join(mut self) -> HFResult<Vec<XetFileInfo>> {
+        (&mut self.0)
+            .await
+            .map_err(|e| HFError::Other(format!("xet upload task failed: {e}")))?
+    }
+}
+
+struct LfsBatch {
+    files: Vec<PendingLfs>,
+    upload: UploadTask,
+    progress_id: Option<u64>,
+}
+
+/// A sealed batch handed to the committer, whose LFS files may still be uploading.
 #[derive(Default)]
 struct CommitJob {
-    adds: Vec<CommitOperation>,
-    lfs_uploaded: HashMap<String, (String, u64)>,
+    regular_adds: Vec<CommitOperation>,
+    lfs: Option<LfsBatch>,
+    content_bytes: u64,
     /// Remote deletes; only the final job carries any.
     deletes: Vec<CommitOperation>,
     is_last: bool,
@@ -292,9 +402,43 @@ impl CommitJob {
     }
 }
 
+/// Uploaded LFS files ready to commit, minus those whose content already matches the remote.
+struct ResolvedLfs {
+    adds: Vec<CommitOperation>,
+    uploaded: HashMap<String, (String, u64)>,
+    unchanged: usize,
+}
+
+/// Pairs a batch's LFS files with xet's per-file results (in the same order), using the sha256 xet
+/// computed while chunking for both the `lfsFile` oid and the unchanged check, like `huggingface_hub`.
+fn resolve_lfs_uploads(files: Vec<PendingLfs>, infos: Vec<XetFileInfo>) -> HFResult<ResolvedLfs> {
+    if files.len() != infos.len() {
+        return Err(HFError::Other(format!("xet returned {} upload results for {} files", infos.len(), files.len())));
+    }
+    let mut resolved = ResolvedLfs {
+        adds: Vec::with_capacity(files.len()),
+        uploaded: HashMap::with_capacity(files.len()),
+        unchanged: 0,
+    };
+    for (file, info) in files.into_iter().zip(infos) {
+        let sha256 = info
+            .sha256
+            .ok_or_else(|| HFError::Other(format!("xet upload of {} returned no sha256", file.path_in_repo)))?;
+        if file.remote_oid.as_deref() == Some(sha256.as_str()) {
+            tracing::debug!(path = file.path_in_repo.as_str(), "skipping unchanged file");
+            resolved.unchanged += 1;
+            continue;
+        }
+        resolved.uploaded.insert(file.path_in_repo.clone(), (sha256, file.size));
+        resolved.adds.push(uploaded_lfs_operation(file.path_in_repo));
+    }
+    Ok(resolved)
+}
+
 /// Settings shared by every batch of one upload.
 struct PipelineContext<'a> {
     revision: &'a str,
+    progress: &'a Option<Progress>,
     create_pr: bool,
     commit_size: &'a AdaptiveCommitSize,
     aggregator: Option<Arc<AggregatingProgress>>,
@@ -350,6 +494,7 @@ impl<T: RepoType> HFRepository<T> {
         let commit_size = AdaptiveCommitSize::new(initial_commit_size_index);
         let context = PipelineContext {
             revision,
+            progress: &params.progress,
             create_pr: params.create_pr,
             commit_size: &commit_size,
             aggregator: params.progress.clone().map(|inner| Arc::new(AggregatingProgress::new(inner))),
@@ -490,7 +635,7 @@ impl<T: RepoType> HFRepository<T> {
             let prepared_count = prepared.len();
             for (index, add) in prepared.into_iter().enumerate() {
                 if let Some(ready) = push_and_take_ready(&mut batch, add, context.commit_size.current()) {
-                    let mut job = self.upload_batch(ready, context).await?;
+                    let mut job = self.start_batch(ready, context);
                     if stream_done && index + 1 == prepared_count {
                         job.finish(&mut pending_deletes);
                     }
@@ -502,7 +647,7 @@ impl<T: RepoType> HFRepository<T> {
             }
             if stream_done {
                 let mut job = if !batch.adds.is_empty() {
-                    self.upload_batch(batch, context).await?
+                    self.start_batch(batch, context)
                 } else if !pending_deletes.is_empty() {
                     CommitJob::default()
                 } else {
@@ -515,7 +660,7 @@ impl<T: RepoType> HFRepository<T> {
             if !batch.adds.is_empty()
                 && (deadline_passed || batch_expired || batch.should_flush(context.commit_size.current()))
             {
-                let job = self.upload_batch(batch.take(), context).await?;
+                let job = self.start_batch(batch.take(), context);
                 send_job(&mut job_sender, job).await?;
             }
         }
@@ -537,17 +682,17 @@ impl<T: RepoType> HFRepository<T> {
         {
             *gitignore = Some(content);
         }
-        let prepared: Vec<(UploadOperation, u64, Vec<u8>, String)> = futures::stream::iter(chunk.drain(..))
+        let prepared: Vec<(UploadOperation, u64, Vec<u8>)> = futures::stream::iter(chunk.drain(..))
             .map(|operation| async move {
-                let (size, sample, sha256) = prepare_source(&operation.source).await?;
-                Ok::<_, HFError>((operation, size, sample, sha256))
+                let (size, sample) = prepare_sample(&operation.source).await?;
+                Ok::<_, HFError>((operation, size, sample))
             })
-            .buffered(HASH_CONCURRENCY)
+            .buffered(SAMPLE_CONCURRENCY)
             .try_collect()
             .await?;
         let files: Vec<(&str, u64, &[u8])> = prepared
             .iter()
-            .map(|(operation, size, sample, _)| (operation.path_in_repo.as_str(), *size, sample.as_slice()))
+            .map(|(operation, size, sample)| (operation.path_in_repo.as_str(), *size, sample.as_slice()))
             .collect();
         let preupload_files = self
             .fetch_upload_modes(
@@ -563,43 +708,43 @@ impl<T: RepoType> HFRepository<T> {
             preupload_files.iter().map(|file| (file.path.as_str(), file)).collect();
 
         let mut kept = Vec::with_capacity(prepared.len());
-        for (operation, size, _, sha256) in prepared {
+        let (mut unchanged, mut ignored) = (0, 0);
+        for (operation, size, _) in prepared {
             let info = preupload_by_path.get(operation.path_in_repo.as_str()).ok_or_else(|| {
                 HFError::malformed_response(format!("preupload response has no entry for {}", operation.path_in_repo))
             })?;
             if info.should_ignore {
                 tracing::debug!(path = operation.path_in_repo.as_str(), "skipping file ignored by the Hub");
+                ignored += 1;
                 continue;
             }
             let lfs = size > 0 && info.upload_mode == "lfs";
-            if let Some(remote_oid) = info.oid.as_deref() {
-                let unchanged = if lfs {
-                    remote_oid == sha256
-                } else {
-                    remote_oid == git_blob_sha1(&operation.source, size).await?
-                };
-                if unchanged {
-                    tracing::debug!(path = operation.path_in_repo.as_str(), "skipping unchanged file");
-                    continue;
-                }
+            if !lfs
+                && let Some(remote_oid) = info.oid.as_deref()
+                && remote_oid == git_blob_sha1(&operation.source, size).await?
+            {
+                tracing::debug!(path = operation.path_in_repo.as_str(), "skipping unchanged file");
+                unchanged += 1;
+                continue;
             }
             kept.push(PreparedAdd {
                 path_in_repo: operation.path_in_repo,
                 source: operation.source,
                 size,
-                sha256,
+                remote_oid: info.oid.clone().filter(|_| lfs),
                 lfs,
             });
         }
+        report_skipped(context.progress, unchanged, ignored);
         if let Some(aggregator) = &context.aggregator {
             aggregator.add_discovered_bytes(kept.iter().map(|add| add.size).sum());
         }
         Ok(kept)
     }
 
-    /// Upload a batch's LFS files via xet and assemble its commit job. Fails when the Hub does not
-    /// offer xet transfer rather than inlining LFS content into the commit.
-    async fn upload_batch(&self, batch: BatchAccumulator, context: &PipelineContext<'_>) -> HFResult<CommitJob> {
+    /// Seals a batch into a commit job, starting its LFS files' xet upload in the background so the
+    /// next batch is classified (and uploaded) while this one finishes.
+    fn start_batch(&self, batch: BatchAccumulator, context: &PipelineContext<'_>) -> CommitJob {
         let duplicates = duplicate_paths(batch.adds.iter().map(|add| add.path_in_repo.as_str()));
         if !duplicates.is_empty() {
             tracing::warn!(
@@ -608,62 +753,47 @@ impl<T: RepoType> HFRepository<T> {
             );
         }
 
-        let mut adds = Vec::with_capacity(batch.adds.len());
+        let mut job = CommitJob::default();
+        let mut lfs_files = Vec::new();
         let mut xet_files: Vec<(String, AddSource)> = Vec::new();
-        let mut lfs_uploaded: HashMap<String, (String, u64)> = HashMap::new();
-        let mut batch_content_bytes = 0u64;
         for add in batch.adds {
-            batch_content_bytes += add.size;
+            job.content_bytes += add.size;
             if add.lfs {
-                lfs_uploaded.insert(add.path_in_repo.clone(), (add.sha256, add.size));
+                lfs_files.push(PendingLfs {
+                    path_in_repo: add.path_in_repo.clone(),
+                    size: add.size,
+                    remote_oid: add.remote_oid,
+                });
                 xet_files.push((add.path_in_repo, add.source));
             } else {
-                adds.push(CommitOperation::Add {
+                job.regular_adds.push(CommitOperation::Add {
                     path_in_repo: add.path_in_repo,
                     source: add.source,
                 });
             }
         }
-
-        if !xet_files.is_empty() {
-            let objects: Vec<(&str, u64)> =
-                lfs_uploaded.values().map(|(sha256, size)| (sha256.as_str(), *size)).collect();
-            // PR uploads omit the target branch ref because contributors may not have write access to it.
-            let transfer_revision = if context.create_pr {
-                None
-            } else {
-                Some(context.revision)
-            };
-            let chosen_transfer = self
-                .post_lfs_batch_info(&self.repo_path(), self.repo_type.url_prefix(), transfer_revision, &objects)
-                .await?;
-            if chosen_transfer.as_deref() != Some("xet") {
-                return Err(HFError::Other(format!(
-                    "the Hub offered {chosen_transfer:?} instead of xet for LFS files; upload_operations and \
-                     upload_folder only support xet transfer"
-                )));
-            }
-            let batch_progress = context
-                .aggregator
-                .clone()
-                .map(|aggregator| Progress::from(aggregator as Arc<dyn ProgressHandler>));
-            self.xet_upload(&xet_files, context.revision, context.create_pr, &batch_progress)
-                .await?;
-            adds.extend(
-                xet_files
-                    .into_iter()
-                    .map(|(path_in_repo, _)| uploaded_lfs_operation(path_in_repo)),
-            );
-        }
-        if let Some(aggregator) = &context.aggregator {
-            aggregator.finish_batch(batch_content_bytes);
+        if xet_files.is_empty() {
+            return job;
         }
 
-        Ok(CommitJob {
-            adds,
-            lfs_uploaded,
-            ..CommitJob::default()
-        })
+        let (progress_id, batch_progress) = match &context.aggregator {
+            Some(aggregator) => {
+                let (id, handler) = aggregator.start_batch();
+                (Some(id), Some(Progress::from(handler as Arc<dyn ProgressHandler>)))
+            },
+            None => (None, None),
+        };
+        let repository = self.clone();
+        let revision = context.revision.to_string();
+        let create_pr = context.create_pr;
+        let upload =
+            tokio::spawn(async move { repository.xet_upload(&xet_files, &revision, create_pr, &batch_progress).await });
+        job.lfs = Some(LfsBatch {
+            files: lfs_files,
+            upload: UploadTask(upload),
+            progress_id,
+        });
+        job
     }
 
     async fn commit_batches(
@@ -678,11 +808,30 @@ impl<T: RepoType> HFRepository<T> {
         let mut last_info: Option<CommitInfo> = None;
         while let Some(job) = job_receiver.next().await {
             let CommitJob {
-                adds,
-                lfs_uploaded,
+                mut regular_adds,
+                lfs,
+                content_bytes,
                 mut deletes,
                 is_last,
             } = job;
+            let mut lfs_uploaded = HashMap::new();
+            let mut progress_id = None;
+            if let Some(LfsBatch {
+                files,
+                upload,
+                progress_id: id,
+            }) = lfs
+            {
+                let resolved = resolve_lfs_uploads(files, upload.join().await?)?;
+                report_skipped(progress, resolved.unchanged, 0);
+                regular_adds.extend(resolved.adds);
+                lfs_uploaded = resolved.uploaded;
+                progress_id = id;
+            }
+            if let Some(aggregator) = &context.aggregator {
+                aggregator.finish_batch(progress_id, content_bytes);
+            }
+            let adds = regular_adds;
             if is_last && !context.committing_emitted.swap(true, Ordering::Relaxed) {
                 progress.emit(UploadEvent::Committing);
             }
@@ -834,6 +983,12 @@ fn uploaded_lfs_operation(path_in_repo: String) -> CommitOperation {
     }
 }
 
+fn report_skipped(progress: &Option<Progress>, unchanged: usize, ignored: usize) {
+    if unchanged + ignored > 0 {
+        progress.emit(UploadEvent::FilesSkipped { unchanged, ignored });
+    }
+}
+
 fn split_into_pieces(mut operations: Vec<CommitOperation>, piece_size: usize) -> Vec<Vec<CommitOperation>> {
     let mut pieces = Vec::with_capacity(operations.len().div_ceil(piece_size));
     while !operations.is_empty() {
@@ -902,6 +1057,8 @@ async fn send_job(job_sender: &mut mpsc::Sender<CommitJob>, job: CommitJob) -> H
 mod tests {
     use std::sync::Mutex;
 
+    use xet::xet_session::XetFileInfo;
+
     use super::*;
 
     #[test]
@@ -960,7 +1117,7 @@ mod tests {
             path_in_repo: path.to_string(),
             source: AddSource::bytes(Vec::new()),
             size,
-            sha256: String::new(),
+            remote_oid: None,
             lfs,
         }
     }
@@ -1141,10 +1298,15 @@ mod tests {
         ignored: Vec<&'static str>,
         /// Paths `preupload` reports with the `lfs` upload mode.
         lfs_paths: Vec<&'static str>,
-        /// Transfer chosen by the LFS batch endpoint.
-        lfs_transfer: &'static str,
         /// Paths left out of the `preupload` response.
         drop_from_preupload: Vec<&'static str>,
+        /// The xet write-token endpoint holds each request until this many have arrived (or 5s pass),
+        /// then answers 404.
+        xet_token_quorum: usize,
+        /// Number of xet write-token requests received so far.
+        xet_token_requests: Arc<AtomicUsize>,
+        /// Largest number of xet write-token requests seen while any was still held.
+        xet_token_peak: Arc<AtomicUsize>,
         /// Every pull request creation body received.
         discussion_bodies: Arc<Mutex<Vec<serde_json::Value>>>,
         /// Every `preupload` request body received.
@@ -1160,9 +1322,11 @@ mod tests {
                 remote_oids: HashMap::new(),
                 ignored: Vec::new(),
                 lfs_paths: Vec::new(),
-                lfs_transfer: "xet",
                 preupload_bodies: Arc::default(),
                 discussion_bodies: Arc::default(),
+                xet_token_quorum: 0,
+                xet_token_requests: Arc::default(),
+                xet_token_peak: Arc::default(),
                 drop_from_preupload: Vec::new(),
             }
         }
@@ -1209,87 +1373,117 @@ mod tests {
         let commit_bodies = Arc::new(Mutex::new(Vec::new()));
         let recorded = requests.clone();
         let recorded_bodies = commit_bodies.clone();
-        let mut remaining_rejections = config.rejected_commits;
+        let remaining_rejections = Arc::new(AtomicUsize::new(config.rejected_commits));
+        let config = Arc::new(config);
         tokio::spawn(async move {
             loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
+                let Ok((sock, _)) = listener.accept().await else {
                     return;
                 };
-                let mut raw = Vec::new();
-                let mut buf = [0u8; 4096];
-                let header_end = loop {
-                    let read = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await.unwrap_or(0);
-                    if read == 0 {
-                        break None;
-                    }
-                    raw.extend_from_slice(&buf[..read]);
-                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                        break Some(pos + 4);
-                    }
-                };
-                let Some(header_end) = header_end else {
-                    continue;
-                };
-                let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
-                let content_length: usize = head
-                    .lines()
-                    .find_map(|line| {
-                        line.to_ascii_lowercase()
-                            .strip_prefix("content-length:")
-                            .map(|v| v.trim().to_string())
-                    })
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(0);
-                while raw.len() < header_end + content_length {
-                    let read = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await.unwrap_or(0);
-                    if read == 0 {
-                        break;
-                    }
-                    raw.extend_from_slice(&buf[..read]);
-                }
-                let request_body = &raw[header_end..];
-                let mut request_line = head.lines().next().unwrap_or_default().to_string();
-                let is_commit = request_line.contains("/commit/");
-                if is_commit {
-                    recorded_bodies
-                        .lock()
-                        .unwrap()
-                        .push(String::from_utf8_lossy(request_body).to_string());
-                }
-                let (status, body) = if is_commit && remaining_rejections == 0 {
-                    let commit_body = String::from_utf8_lossy(request_body);
-                    let files = commit_body.matches(r#""key":"file""#).count();
-                    let deletes = commit_body.matches(r#""key":"deletedFile""#).count();
-                    request_line.push_str(&format!(" deletes={deletes} files={files}"));
-                    ("200 OK", r#"{"commitOid":"abc"}"#.to_string())
-                } else if is_commit {
-                    remaining_rejections = remaining_rejections.saturating_sub(1);
-                    (config.reject_status, r#"{"error":"no"}"#.to_string())
-                } else if request_line.contains("/tree/") {
-                    ("200 OK", config.tree_response())
-                } else if request_line.contains("/commits/") {
-                    ("200 OK", r#"[{"id":"head0","authors":[],"title":"t","message":"m"}]"#.to_string())
-                } else if request_line.contains("/discussions") {
-                    if let Ok(body) = serde_json::from_slice(request_body) {
-                        config.discussion_bodies.lock().unwrap().push(body);
-                    }
-                    ("200 OK", r#"{"num":3}"#.to_string())
-                } else if request_line.contains("/preupload/") {
-                    ("200 OK", config.preupload_response(request_body))
-                } else if request_line.contains("/info/lfs/objects/batch") {
-                    ("200 OK", serde_json::json!({ "transfer": config.lfs_transfer }).to_string())
-                } else {
-                    ("404 Not Found", r#"{"error":"unexpected request"}"#.to_string())
-                };
-                recorded.lock().unwrap().push(request_line);
-                let response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, response.as_bytes()).await;
+                tokio::spawn(serve_connection(
+                    sock,
+                    config.clone(),
+                    remaining_rejections.clone(),
+                    recorded.clone(),
+                    recorded_bodies.clone(),
+                ));
             }
         });
         (format!("http://{addr}"), requests, commit_bodies)
+    }
+
+    async fn serve_connection(
+        mut sock: tokio::net::TcpStream,
+        config: Arc<HubConfig>,
+        remaining_rejections: Arc<AtomicUsize>,
+        recorded: Recorded,
+        recorded_bodies: Recorded,
+    ) {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let header_end = loop {
+            let read = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await.unwrap_or(0);
+            if read == 0 {
+                break None;
+            }
+            raw.extend_from_slice(&buf[..read]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break Some(pos + 4);
+            }
+        };
+        let Some(header_end) = header_end else {
+            return;
+        };
+        let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
+        let content_length: usize = head
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .map(|v| v.trim().to_string())
+            })
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        while raw.len() < header_end + content_length {
+            let read = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await.unwrap_or(0);
+            if read == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..read]);
+        }
+        let request_body = &raw[header_end..];
+        let mut request_line = head.lines().next().unwrap_or_default().to_string();
+        let is_commit = request_line.contains("/commit/");
+        if is_commit {
+            recorded_bodies
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(request_body).to_string());
+        }
+        let rejected = is_commit
+            && remaining_rejections
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| remaining.checked_sub(1))
+                .is_ok();
+        let (status, body) = if rejected {
+            (config.reject_status, r#"{"error":"no"}"#.to_string())
+        } else if is_commit {
+            let commit_body = String::from_utf8_lossy(request_body);
+            let files = commit_body.matches(r#""key":"file""#).count();
+            let deletes = commit_body.matches(r#""key":"deletedFile""#).count();
+            request_line.push_str(&format!(" deletes={deletes} files={files}"));
+            ("200 OK", r#"{"commitOid":"abc"}"#.to_string())
+        } else if request_line.contains("/tree/") {
+            ("200 OK", config.tree_response())
+        } else if request_line.contains("/commits/") {
+            ("200 OK", r#"[{"id":"head0","authors":[],"title":"t","message":"m"}]"#.to_string())
+        } else if request_line.contains("/discussions") {
+            if let Ok(body) = serde_json::from_slice(request_body) {
+                config.discussion_bodies.lock().unwrap().push(body);
+            }
+            ("200 OK", r#"{"num":3}"#.to_string())
+        } else if request_line.contains("/preupload/") {
+            ("200 OK", config.preupload_response(request_body))
+        } else if request_line.contains("/xet-write-token/") {
+            config.xet_token_requests.fetch_add(1, Ordering::SeqCst);
+            let started = Instant::now();
+            while config.xet_token_requests.load(Ordering::SeqCst) < config.xet_token_quorum
+                && started.elapsed() < Duration::from_secs(5)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            config
+                .xet_token_peak
+                .fetch_max(config.xet_token_requests.load(Ordering::SeqCst), Ordering::SeqCst);
+            ("404 Not Found", r#"{"error":"no xet in tests"}"#.to_string())
+        } else {
+            ("404 Not Found", r#"{"error":"unexpected request"}"#.to_string())
+        };
+        recorded.lock().unwrap().push(request_line);
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, response.as_bytes()).await;
     }
 
     fn test_client(endpoint: String) -> crate::HFClient {
@@ -1319,6 +1513,9 @@ mod tests {
                     format!("pr_opened {pr_num} {pr_url}")
                 },
                 ProgressEvent::Upload(UploadEvent::Complete) => "complete".to_string(),
+                ProgressEvent::Upload(UploadEvent::FilesSkipped { unchanged, ignored }) => {
+                    format!("skipped unchanged={unchanged} ignored={ignored}")
+                },
                 _ => return,
             };
             self.0.lock().unwrap().push(name);
@@ -1430,27 +1627,44 @@ mod tests {
     #[test]
     fn aggregating_progress_rebases_onto_growing_totals() {
         let capture = Arc::new(CaptureProgress::default());
-        let aggregator = AggregatingProgress::new(Progress::from(capture.clone()));
+        let aggregator = Arc::new(AggregatingProgress::new(Progress::from(capture.clone())));
         aggregator.add_discovered_bytes(50);
-        aggregator.on_progress(&progress_event(10, 5));
-        aggregator.on_progress(&progress_event(50, 30));
-        aggregator.finish_batch(50);
+        let (first_id, first) = aggregator.start_batch();
+        first.on_progress(&progress_event(10, 5));
+        first.on_progress(&progress_event(50, 30));
+        aggregator.finish_batch(Some(first_id), 50);
         aggregator.add_discovered_bytes(50);
-        aggregator.on_progress(&progress_event(20, 10));
+        let (_, second) = aggregator.start_batch();
+        second.on_progress(&progress_event(20, 10));
         let seen = capture.0.lock().unwrap().clone();
         assert_eq!(seen, vec![(10, 50, 5, 30), (50, 50, 30, 30), (70, 100, 40, 60)]);
     }
 
     #[test]
+    fn aggregating_progress_sums_concurrent_batches() {
+        let capture = Arc::new(CaptureProgress::default());
+        let aggregator = Arc::new(AggregatingProgress::new(Progress::from(capture.clone())));
+        aggregator.add_discovered_bytes(100);
+        let (_, first) = aggregator.start_batch();
+        let (_, second) = aggregator.start_batch();
+        first.on_progress(&progress_event(10, 5));
+        second.on_progress(&progress_event(20, 10));
+        first.on_progress(&progress_event(15, 6));
+        let seen = capture.0.lock().unwrap().clone();
+        assert_eq!(seen, vec![(10, 100, 5, 30), (30, 100, 15, 60), (35, 100, 16, 60)]);
+    }
+
+    #[test]
     fn aggregating_progress_drops_inner_lifecycle_events() {
         let capture = Arc::new(CaptureProgress::default());
-        let aggregator = AggregatingProgress::new(Progress::from(capture.clone()));
-        aggregator.on_progress(&ProgressEvent::Upload(UploadEvent::Start {
+        let aggregator = Arc::new(AggregatingProgress::new(Progress::from(capture.clone())));
+        let (_, batch) = aggregator.start_batch();
+        batch.on_progress(&ProgressEvent::Upload(UploadEvent::Start {
             total_files: 3,
             total_bytes: 100,
         }));
-        aggregator.on_progress(&ProgressEvent::Upload(UploadEvent::Committing));
-        aggregator.on_progress(&ProgressEvent::Upload(UploadEvent::Complete));
+        batch.on_progress(&ProgressEvent::Upload(UploadEvent::Committing));
+        batch.on_progress(&ProgressEvent::Upload(UploadEvent::Complete));
         assert_eq!(capture.1.load(Ordering::Relaxed), 0);
     }
 
@@ -1729,7 +1943,7 @@ mod tests {
     }
 
     /// Stream source whose first read waits until `barrier` is reached by every source sharing it,
-    /// so hashing these sources one at a time never finishes.
+    /// so sampling these sources one at a time never finishes.
     struct RendezvousFactory {
         barrier: Arc<tokio::sync::Barrier>,
         opened: AtomicBool,
@@ -1748,7 +1962,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chunk_sources_are_hashed_concurrently() {
+    async fn chunk_sources_are_sampled_concurrently() {
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let (sender, upload, requests, _) = start_tuned_upload(
             Duration::from_secs(3600),
@@ -1772,14 +1986,14 @@ mod tests {
         drop(sender);
         tokio::time::timeout(Duration::from_secs(10), upload)
             .await
-            .expect("sources were hashed one at a time")
+            .expect("sources were sampled one at a time")
             .unwrap()
             .unwrap();
         assert_eq!(commit_files(&requests), vec![2]);
     }
 
     #[tokio::test]
-    async fn classify_chunk_preserves_order_under_concurrent_hashing() {
+    async fn classify_chunk_preserves_order_under_concurrent_sampling() {
         let (sender, upload, _, commit_bodies) = start_tuned_upload(
             Duration::from_secs(3600),
             INITIAL_COMMIT_SIZE_INDEX,
@@ -1947,19 +2161,122 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upload_without_xet_transfer_fails_before_committing() {
+    async fn lfs_uploads_of_consecutive_batches_run_concurrently() {
         let hub = HubConfig {
-            lfs_paths: vec!["big.bin"],
-            lfs_transfer: "basic",
+            lfs_paths: vec!["f0.txt", "f20.txt"],
+            xet_token_quorum: 2,
             ..HubConfig::default()
         };
+        let peak = hub.xet_token_peak.clone();
         let (result, requests, _) =
-            run_upload(vec!["big.bin".to_string()], INITIAL_COMMIT_SIZE_INDEX, hub, upload_params()).await;
-        let Err(HFError::Other(message)) = result else {
-            panic!("expected HFError::Other, got {result:?}");
-        };
-        assert!(message.contains("xet"), "{message}");
+            run_upload(file_names(0..2 * COMMIT_SIZE_SCALE[0]), SMALLEST_COMMIT_SIZE_INDEX, hub, upload_params()).await;
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(peak.load(Ordering::SeqCst), 2, "the second batch's upload did not start during the first's");
         assert_eq!(commit_count(&requests), 0);
+    }
+
+    /// Stream source of `chunks` 1 KiB chunks counting every chunk pulled across all reads.
+    struct CountingFactory {
+        chunks: usize,
+        pulled: Arc<AtomicUsize>,
+    }
+
+    impl crate::repository::StreamFactory for CountingFactory {
+        fn open(&self) -> crate::repository::SourceByteStream {
+            let pulled = self.pulled.clone();
+            Box::pin(futures::stream::iter(0..self.chunks).map(move |_| {
+                pulled.fetch_add(1, Ordering::SeqCst);
+                Ok(bytes::Bytes::from(vec![b'x'; 1024]))
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn lfs_sources_are_only_sampled_before_upload() {
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let factory = Arc::new(CountingFactory {
+            chunks: 64,
+            pulled: pulled.clone(),
+        });
+        let hub = HubConfig {
+            lfs_paths: vec!["big.bin"],
+            ..HubConfig::default()
+        };
+        let (sender, upload, requests, _) =
+            start_tuned_upload(Duration::from_secs(3600), INITIAL_COMMIT_SIZE_INDEX, hub, upload_params()).await;
+        sender
+            .unbounded_send(Ok(UploadOperation::new(
+                "big.bin",
+                AddSource::stream(crate::repository::StreamSource::new(factory, 64 * 1024)),
+            )))
+            .unwrap();
+        drop(sender);
+        assert!(upload.await.unwrap().is_err());
+        assert_eq!(pulled.load(Ordering::SeqCst), 1);
+        assert!(!sent_any(&requests, "/info/lfs/objects/batch"), "{requests:?}");
+    }
+
+    #[tokio::test]
+    async fn skipped_files_are_reported() {
+        let hub = HubConfig {
+            remote_oids: HashMap::from([(
+                "f0.txt".to_string(),
+                "c1b0730e0133447badcfd47fd144e254807b06e1".to_string(),
+            )]),
+            ignored: vec!["f1.txt"],
+            ..HubConfig::default()
+        };
+        let capture = Arc::new(LifecycleProgress::default());
+        let params = UploadOperationsParams {
+            progress: Some(Progress::from(capture.clone() as Arc<dyn ProgressHandler>)),
+            ..upload_params()
+        };
+        let (result, _, _) = run_upload(file_names(0..3), INITIAL_COMMIT_SIZE_INDEX, hub, params).await;
+        result.unwrap();
+        let events = capture.0.lock().unwrap().clone();
+        assert!(events.contains(&"skipped unchanged=1 ignored=1".to_string()), "{events:?}");
+    }
+
+    fn pending_lfs(path: &str, remote_oid: Option<&str>) -> PendingLfs {
+        PendingLfs {
+            path_in_repo: path.to_string(),
+            size: 3,
+            remote_oid: remote_oid.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn resolved_lfs_drops_files_whose_uploaded_sha256_matches_the_remote() {
+        let infos = vec![
+            XetFileInfo::new_with_sha256("h0".to_string(), 3, "same".to_string()),
+            XetFileInfo::new_with_sha256("h1".to_string(), 3, "new".to_string()),
+            XetFileInfo::new_with_sha256("h2".to_string(), 3, "fresh".to_string()),
+        ];
+        let pending = vec![
+            pending_lfs("a.bin", Some("same")),
+            pending_lfs("b.bin", Some("old")),
+            pending_lfs("c.bin", None),
+        ];
+        let resolved = resolve_lfs_uploads(pending, infos).unwrap();
+        assert_eq!(resolved.unchanged, 1);
+        let paths: Vec<&str> = resolved
+            .adds
+            .iter()
+            .map(|operation| match operation {
+                CommitOperation::Add { path_in_repo, .. } => path_in_repo.as_str(),
+                CommitOperation::Delete { .. } => panic!("unexpected delete"),
+            })
+            .collect();
+        assert_eq!(paths, ["b.bin", "c.bin"]);
+        assert_eq!(resolved.uploaded["b.bin"], ("new".to_string(), 3));
+        assert!(!resolved.uploaded.contains_key("a.bin"));
+    }
+
+    #[test]
+    fn resolved_lfs_requires_a_sha256_per_file() {
+        let missing_sha = vec![XetFileInfo::new("h0".to_string(), 3)];
+        assert!(resolve_lfs_uploads(vec![pending_lfs("a.bin", None)], missing_sha).is_err());
+        assert!(resolve_lfs_uploads(vec![pending_lfs("a.bin", None)], Vec::new()).is_err());
     }
 
     #[tokio::test]

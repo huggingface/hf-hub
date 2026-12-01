@@ -296,6 +296,16 @@ pub enum UploadEvent {
         commit_oid: Option<String>,
     },
 
+    /// Emitted by `upload_operations` / `upload_folder` when files are left out of the upload: `unchanged` files
+    /// already match the remote content, `ignored` files are excluded by the repository's `.gitignore` rules.
+    /// Counts are per event; sum them for the upload's totals.
+    FilesSkipped {
+        /// Files whose content matches the remote one.
+        unchanged: usize,
+        /// Files the Hub ignores.
+        ignored: usize,
+    },
+
     /// Terminal event on success. Not emitted on failure — check the returned `Result`.
     Complete,
 }
