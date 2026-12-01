@@ -357,7 +357,8 @@ impl<T: RepoType> HFRepository<T> {
 
         // Zero buffer: one ready batch may wait while the next one uploads.
         let (job_sender, job_receiver) = mpsc::channel::<CommitJob>(0);
-        let coordinator = std::pin::pin!(self.coordinate(operations, &context, pending_deletes, job_sender));
+        let coordinator =
+            std::pin::pin!(self.coordinate(operations, &context, pending_deletes, params.gitignore, job_sender));
         let committer = std::pin::pin!(self.commit_batches(
             job_receiver,
             &context,
@@ -432,11 +433,11 @@ impl<T: RepoType> HFRepository<T> {
         mut operations: UploadOperationStream,
         context: &PipelineContext<'_>,
         mut pending_deletes: BTreeSet<String>,
+        mut gitignore: Option<String>,
         mut job_sender: mpsc::Sender<CommitJob>,
     ) -> HFResult<()> {
         let mut batch = BatchAccumulator::new();
         let mut chunk = Vec::with_capacity(PREUPLOAD_BATCH_SIZE);
-        let mut gitignore = None;
         let mut chunk_started_at = None;
         loop {
             let mut deadline_passed = false;
@@ -1500,6 +1501,7 @@ mod tests {
             parent_commit: None,
             delete_patterns: None,
             delete_root: String::new(),
+            gitignore: None,
             progress: None,
         }
     }
@@ -1829,6 +1831,44 @@ mod tests {
             UploadOperation::bytes("a.txt", b"a".as_slice()),
         ])
         .await;
+        assert!(gitignores.iter().all(Option::is_none), "{gitignores:?}");
+    }
+
+    async fn upload_folder_preupload_gitignores(path_in_repo: &str) -> Vec<Option<String>> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".github")).unwrap();
+        for index in 0..PREUPLOAD_BATCH_SIZE + 10 {
+            std::fs::write(dir.path().join(format!(".github/f{index:04}.yml")), b"x").unwrap();
+        }
+        std::fs::write(dir.path().join(".gitignore"), b"*.log\n").unwrap();
+        let hub = HubConfig::default();
+        let preupload_bodies = hub.preupload_bodies.clone();
+        let (endpoint, _, _) = spawn_hub(hub).await;
+        test_client(endpoint)
+            .model("owner", "repo")
+            .upload_folder()
+            .folder_path(dir.path())
+            .path_in_repo(path_in_repo)
+            .send()
+            .await
+            .unwrap();
+        let bodies = preupload_bodies.lock().unwrap().clone();
+        assert!(bodies.len() >= 2, "{}", bodies.len());
+        bodies
+            .iter()
+            .map(|body| body.get("gitIgnore").map(|value| value.as_str().unwrap().to_string()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn upload_folder_forwards_root_gitignore_from_the_first_preupload() {
+        let gitignores = upload_folder_preupload_gitignores("").await;
+        assert!(gitignores.iter().all(|gitignore| gitignore.as_deref() == Some("*.log\n")), "{gitignores:?}");
+    }
+
+    #[tokio::test]
+    async fn upload_folder_into_subfolder_does_not_forward_gitignore() {
+        let gitignores = upload_folder_preupload_gitignores("data").await;
         assert!(gitignores.iter().all(Option::is_none), "{gitignores:?}");
     }
 
