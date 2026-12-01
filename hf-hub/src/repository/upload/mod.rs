@@ -335,6 +335,8 @@ impl<T: RepoType> HFRepository<T> {
             file_infos.push(((*path_in_repo).clone(), size, sample, sha256_oid, source));
         }
 
+        let gitignore = uploaded_gitignore(add_ops.iter().map(|(path, source)| (path.as_str(), *source))).await?;
+
         // Step 2: Call preupload endpoint to classify files as "lfs" or "regular"
         tracing::info!("calling preupload endpoint to classify {} files", file_infos.len());
         let preupload_files = self
@@ -346,6 +348,7 @@ impl<T: RepoType> HFRepository<T> {
                     .iter()
                     .map(|(path, size, sample, _, _)| (path.as_str(), *size, sample.as_slice()))
                     .collect::<Vec<_>>(),
+                gitignore.as_deref(),
                 params.create_pr,
             )
             .await?;
@@ -384,6 +387,7 @@ impl<T: RepoType> HFRepository<T> {
         api_segment: &str,
         revision: &str,
         files: &[(&str, u64, &[u8])],
+        gitignore: Option<&str>,
         create_pr: bool,
     ) -> HFResult<Vec<PreuploadFileInfo>> {
         let url = format!("{}/preupload/{}", self.hf_client.api_url(api_segment, repo_id), encode_ref(revision));
@@ -399,7 +403,10 @@ impl<T: RepoType> HFRepository<T> {
             })
             .collect();
 
-        let body = serde_json::json!({ "files": files_payload });
+        let mut body = serde_json::json!({ "files": files_payload });
+        if let Some(gitignore) = gitignore {
+            body["gitIgnore"] = serde_json::Value::from(gitignore);
+        }
 
         let headers = self.hf_client.auth_headers();
         let response = retry::retry(self.hf_client.retry_config(), || {
@@ -556,16 +563,8 @@ struct LfsBatchResponse {
     transfer: Option<String>,
 }
 
-fn write_ndjson_line(body: &mut Vec<u8>, line: &serde_json::Value) -> HFResult<()> {
-    serde_json::to_writer(&mut *body, line)?;
-    body.push(b'\n');
-    Ok(())
-}
-
-/// Appends a base64 `file` entry, encoding the content straight into `body` (base64 output needs
-/// no JSON escaping) instead of building an intermediate string and JSON value.
-async fn write_inline_entry(body: &mut Vec<u8>, path_in_repo: &str, source: &AddSource) -> HFResult<()> {
-    let content: bytes::Bytes = match source {
+async fn read_source_bytes(source: &AddSource) -> HFResult<bytes::Bytes> {
+    Ok(match source {
         #[cfg(not(target_family = "wasm"))]
         AddSource::File(path) => bytes::Bytes::from(tokio::fs::read(path).await?),
         AddSource::Bytes(bytes) => bytes.clone(),
@@ -577,7 +576,33 @@ async fn write_inline_entry(body: &mut Vec<u8>, path_in_repo: &str, source: &Add
             }
             buf.freeze()
         },
+    })
+}
+
+/// Content of the repository-root `.gitignore` among `operations`, which the Hub applies to the
+/// preupload's `shouldIgnore` checks in place of the hosted one.
+async fn uploaded_gitignore<'a>(
+    mut operations: impl Iterator<Item = (&'a str, &'a AddSource)>,
+) -> HFResult<Option<String>> {
+    let Some((_, source)) = operations.find(|(path_in_repo, _)| *path_in_repo == ".gitignore") else {
+        return Ok(None);
     };
+    let content = read_source_bytes(source).await?;
+    String::from_utf8(content.to_vec())
+        .map(Some)
+        .map_err(|_| HFError::InvalidParameter(".gitignore is not valid UTF-8".to_string()))
+}
+
+fn write_ndjson_line(body: &mut Vec<u8>, line: &serde_json::Value) -> HFResult<()> {
+    serde_json::to_writer(&mut *body, line)?;
+    body.push(b'\n');
+    Ok(())
+}
+
+/// Appends a base64 `file` entry, encoding the content straight into `body` (base64 output needs
+/// no JSON escaping) instead of building an intermediate string and JSON value.
+async fn write_inline_entry(body: &mut Vec<u8>, path_in_repo: &str, source: &AddSource) -> HFResult<()> {
+    let content = read_source_bytes(source).await?;
     body.extend_from_slice(br#"{"key":"file","value":{"content":""#);
     let start = body.len();
     body.resize(start + base64::encoded_len(content.len(), true).unwrap_or_default(), 0);
@@ -743,7 +768,7 @@ mod tests {
             .build()
             .unwrap()
             .model("owner", "repo")
-            .fetch_upload_modes("owner/repo", "models", "main", &[], true)
+            .fetch_upload_modes("owner/repo", "models", "main", &[], None, true)
             .await
             .unwrap();
 
@@ -888,6 +913,9 @@ impl<T: RepoType> HFRepository<T> {
     /// - `parent_commit`: expected parent commit SHA, checked on the first commit only.
     /// - `delete_patterns`: globs of remote files (full repository paths) to delete in the final commit.
     /// - `progress`: optional progress handler.
+    ///
+    /// A repository-root `.gitignore` in the stream is forwarded to the Hub's ignore checks from the
+    /// preupload batch it arrives in onward; files classified before it use the hosted `.gitignore`.
     #[cfg(not(target_family = "wasm"))]
     #[builder(finish_fn = send)]
     pub async fn upload_operations<S>(

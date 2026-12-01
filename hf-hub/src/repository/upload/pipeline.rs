@@ -22,7 +22,9 @@ use globset::GlobSet;
 use serde::Deserialize;
 
 use super::walk::compile_patterns;
-use super::{CreateCommitParams, PreuploadFileInfo, UploadOperationsParams, git_blob_sha1, prepare_source};
+use super::{
+    CreateCommitParams, PreuploadFileInfo, UploadOperationsParams, git_blob_sha1, prepare_source, uploaded_gitignore,
+};
 use crate::constants;
 use crate::error::{HFError, HFResult, NotFoundContext};
 use crate::progress::{EmitEvent, Progress, ProgressEvent, ProgressHandler, UploadEvent};
@@ -431,6 +433,7 @@ impl<T: RepoType> HFRepository<T> {
     ) -> HFResult<()> {
         let mut batch = BatchAccumulator::new();
         let mut chunk = Vec::with_capacity(PREUPLOAD_BATCH_SIZE);
+        let mut gitignore = None;
         let mut chunk_started_at = None;
         loop {
             let mut deadline_passed = false;
@@ -475,7 +478,7 @@ impl<T: RepoType> HFRepository<T> {
                     None => {},
                 }
             }
-            let prepared = self.classify_chunk(&mut chunk, context).await?;
+            let prepared = self.classify_chunk(&mut chunk, &mut gitignore, context).await?;
             chunk_started_at = None;
             let prepared_count = prepared.len();
             for (index, add) in prepared.into_iter().enumerate() {
@@ -512,14 +515,20 @@ impl<T: RepoType> HFRepository<T> {
     }
 
     /// Classify (and drain) a chunk of operations via `preupload`, dropping files the Hub ignores or
-    /// already holds with identical content.
+    /// already holds with identical content. A root `.gitignore` in the chunk replaces `gitignore`,
+    /// which is forwarded with this and every later preupload.
     async fn classify_chunk(
         &self,
         chunk: &mut Vec<UploadOperation>,
+        gitignore: &mut Option<String>,
         context: &PipelineContext<'_>,
     ) -> HFResult<Vec<PreparedAdd>> {
         if chunk.is_empty() {
             return Ok(Vec::new());
+        }
+        if let Some(content) = uploaded_gitignore(chunk.iter().map(|op| (op.path_in_repo.as_str(), &op.source))).await?
+        {
+            *gitignore = Some(content);
         }
         let prepared: Vec<(UploadOperation, u64, Vec<u8>, String)> = futures::stream::iter(chunk.drain(..))
             .map(|operation| async move {
@@ -534,7 +543,14 @@ impl<T: RepoType> HFRepository<T> {
             .map(|(operation, size, sample, _)| (operation.path_in_repo.as_str(), *size, sample.as_slice()))
             .collect();
         let preupload_files = self
-            .fetch_upload_modes(&self.repo_path(), self.repo_type.plural(), context.revision, &files, context.create_pr)
+            .fetch_upload_modes(
+                &self.repo_path(),
+                self.repo_type.plural(),
+                context.revision,
+                &files,
+                gitignore.as_deref(),
+                context.create_pr,
+            )
             .await?;
         let preupload_by_path: HashMap<&str, &PreuploadFileInfo> =
             preupload_files.iter().map(|file| (file.path.as_str(), file)).collect();
@@ -1115,6 +1131,8 @@ mod tests {
         lfs_paths: Vec<&'static str>,
         /// Transfer chosen by the LFS batch endpoint.
         lfs_transfer: &'static str,
+        /// Every `preupload` request body received.
+        preupload_bodies: Arc<Mutex<Vec<serde_json::Value>>>,
     }
 
     impl Default for HubConfig {
@@ -1127,6 +1145,7 @@ mod tests {
                 ignored: Vec::new(),
                 lfs_paths: Vec::new(),
                 lfs_transfer: "xet",
+                preupload_bodies: Arc::default(),
             }
         }
     }
@@ -1134,6 +1153,7 @@ mod tests {
     impl HubConfig {
         fn preupload_response(&self, request_body: &[u8]) -> String {
             let request: serde_json::Value = serde_json::from_slice(request_body).unwrap();
+            self.preupload_bodies.lock().unwrap().push(request.clone());
             let files: Vec<serde_json::Value> = request["files"]
                 .as_array()
                 .unwrap()
@@ -1760,6 +1780,65 @@ mod tests {
             .flat_map(|body| entry_paths(body, "file"))
             .collect();
         assert_eq!(committed, paths);
+    }
+
+    async fn preupload_gitignores(operations: Vec<UploadOperation>) -> Vec<Option<String>> {
+        let hub = HubConfig::default();
+        let preupload_bodies = hub.preupload_bodies.clone();
+        let (sender, upload, _, _) =
+            start_tuned_upload(Duration::from_secs(3600), INITIAL_COMMIT_SIZE_INDEX, hub, upload_params()).await;
+        for operation in operations {
+            sender.unbounded_send(Ok(operation)).unwrap();
+        }
+        drop(sender);
+        upload.await.unwrap().unwrap();
+        let bodies = preupload_bodies.lock().unwrap().clone();
+        assert!(!bodies.is_empty());
+        bodies
+            .iter()
+            .map(|body| body.get("gitIgnore").map(|value| value.as_str().unwrap().to_string()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn uploaded_gitignore_is_forwarded_to_preupload() {
+        let gitignores = preupload_gitignores(vec![
+            UploadOperation::bytes(".gitignore", b"*.log\n".as_slice()),
+            UploadOperation::bytes("a.txt", b"a".as_slice()),
+        ])
+        .await;
+        assert!(gitignores.iter().all(|gitignore| gitignore.as_deref() == Some("*.log\n")), "{gitignores:?}");
+    }
+
+    #[tokio::test]
+    async fn preupload_omits_gitignore_when_not_uploaded() {
+        let gitignores = preupload_gitignores(vec![
+            UploadOperation::bytes("sub/.gitignore", b"*.log\n".as_slice()),
+            UploadOperation::bytes("a.txt", b"a".as_slice()),
+        ])
+        .await;
+        assert!(gitignores.iter().all(Option::is_none), "{gitignores:?}");
+    }
+
+    #[tokio::test]
+    async fn create_commit_forwards_gitignore_to_preupload() {
+        let hub = HubConfig::default();
+        let preupload_bodies = hub.preupload_bodies.clone();
+        let (endpoint, _, _) = spawn_hub(hub).await;
+        test_client(endpoint)
+            .model("owner", "repo")
+            .create_commit()
+            .operations(vec![
+                CommitOperation::add_bytes(".gitignore", b"*.log\n".as_slice()),
+                CommitOperation::add_bytes("a.txt", b"a".as_slice()),
+            ])
+            .commit_message("c")
+            .send()
+            .await
+            .unwrap();
+        let bodies = preupload_bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["gitIgnore"], "*.log\n");
     }
 
     #[tokio::test]
