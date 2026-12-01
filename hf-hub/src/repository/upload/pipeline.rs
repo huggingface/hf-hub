@@ -803,8 +803,9 @@ fn split_into_pieces(mut operations: Vec<CommitOperation>, piece_size: usize) ->
     pieces
 }
 
-/// Commit failures that a smaller commit cannot fix: rejected credentials or permissions, a missing
-/// repository or revision, and conflicting or failed-precondition (e.g., `parent_commit`) commits.
+/// Commit failures that a smaller commit cannot fix: malformed or unprocessable commits, rejected
+/// credentials or permissions, a missing repository or revision, and conflicting or
+/// failed-precondition (e.g., `parent_commit`) commits.
 fn is_non_retryable_commit_error(err: &HFError) -> bool {
     match err {
         HFError::AuthRequired { .. }
@@ -813,7 +814,7 @@ fn is_non_retryable_commit_error(err: &HFError) -> bool {
         | HFError::RevisionNotFound { .. }
         | HFError::EntryNotFound { .. }
         | HFError::Conflict { .. } => true,
-        HFError::Http { context } => matches!(context.status.as_u16(), 401 | 403 | 404 | 409 | 412),
+        HFError::Http { context } => matches!(context.status.as_u16(), 400 | 401 | 403 | 404 | 409 | 412 | 422),
         _ => false,
     }
 }
@@ -1053,9 +1054,22 @@ mod tests {
         assert!(is_non_retryable_commit_error(&HFError::Http {
             context: Box::new(context(412))
         }));
-        assert!(!is_non_retryable_commit_error(&HFError::Http {
-            context: Box::new(context(500))
-        }));
+        for status in [400, 422] {
+            assert!(
+                is_non_retryable_commit_error(&HFError::Http {
+                    context: Box::new(context(status))
+                }),
+                "{status}"
+            );
+        }
+        for status in [413, 500] {
+            assert!(
+                !is_non_retryable_commit_error(&HFError::Http {
+                    context: Box::new(context(status))
+                }),
+                "{status}"
+            );
+        }
         assert!(!is_non_retryable_commit_error(&HFError::Other("timeout".to_string())));
     }
 
@@ -1665,7 +1679,13 @@ mod tests {
 
     #[tokio::test]
     async fn non_retryable_commit_error_is_returned_without_resplitting() {
-        for reject_status in ["403 Forbidden", "409 Conflict", "412 Precondition Failed"] {
+        for reject_status in [
+            "400 Bad Request",
+            "403 Forbidden",
+            "409 Conflict",
+            "412 Precondition Failed",
+            "422 Unprocessable Entity",
+        ] {
             let hub = HubConfig {
                 rejected_commits: 1,
                 reject_status,
