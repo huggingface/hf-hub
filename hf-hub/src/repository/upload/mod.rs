@@ -997,10 +997,14 @@ impl<T: RepoType> HFRepository<T> {
     /// character classes, etc.), where `*` also matches `/` and a trailing `/` (e.g., `logs/`) matches
     /// everything below that directory. Backslashes in patterns are treated as path separators. Path
     /// strings are forward-slash-joined regardless of platform. An invalid pattern fails with
-    /// [`crate::HFError::InvalidParameter`] before any request is made.
+    /// [`crate::HFError::InvalidParameter`] before any request is made. Unlike `huggingface_hub`'s
+    /// `fnmatch`, `**/x` also matches a root-level `x`, `{a,b}` is an alternation, `[^x]` is a
+    /// negated class, and an unclosed `[` is an error rather than a literal.
     ///
-    /// `.git` and `.cache/huggingface` folders are always skipped. Symlinks to files are uploaded
-    /// with the target's content; symlinks to directories are not followed.
+    /// `.git` and `.cache/huggingface` folders are always skipped; any other file inside a `.git` or
+    /// `.cache` folder fails the upload with [`crate::HFError::InvalidParameter`], as in
+    /// `huggingface_hub`. Symlinks to files are uploaded with the target's content; symlinks to
+    /// directories are not followed.
     ///
     /// # Parameters
     ///

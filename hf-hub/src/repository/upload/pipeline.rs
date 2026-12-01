@@ -6,7 +6,8 @@
 //! each batch's LFS content via xet while a committer commits the previous batch, so transfer and commit
 //! round-trips overlap. Files the Hub reports as unchanged or ignored are dropped before committing. A small
 //! folder lands as a single commit; a large one as several commits. Remote deletes ride the final commit, so
-//! an upload that fails midway never deletes anything. With `create_pr`, the pull request is opened right
+//! an upload that fails midway never deletes anything (`huggingface_hub` instead sends them with the first
+//! commit). With `create_pr`, the pull request is opened right
 //! before the first commit and every commit targets its `refs/pr/N` ref.
 
 use std::borrow::Cow;
@@ -36,6 +37,8 @@ pub(super) type UploadOperationStream = Pin<Box<dyn Stream<Item = HFResult<Uploa
 
 /// Files classified per `preupload` call.
 const PREUPLOAD_BATCH_SIZE: usize = 256;
+/// Folders no upload may write into, like `huggingface_hub`'s `FORBIDDEN_FOLDERS`.
+const FORBIDDEN_FOLDERS: [&str; 2] = [".git", ".cache"];
 /// Files of a preupload chunk hashed at once.
 const HASH_CONCURRENCY: usize = 8;
 /// Files-per-commit ladder; grows after fast full commits, shrinks after slow or failed ones.
@@ -557,13 +560,15 @@ impl<T: RepoType> HFRepository<T> {
 
         let mut kept = Vec::with_capacity(prepared.len());
         for (operation, size, _, sha256) in prepared {
-            let info = preupload_by_path.get(operation.path_in_repo.as_str());
-            if info.is_some_and(|info| info.should_ignore) {
+            let info = preupload_by_path.get(operation.path_in_repo.as_str()).ok_or_else(|| {
+                HFError::malformed_response(format!("preupload response has no entry for {}", operation.path_in_repo))
+            })?;
+            if info.should_ignore {
                 tracing::debug!(path = operation.path_in_repo.as_str(), "skipping file ignored by the Hub");
                 continue;
             }
-            let lfs = size > 0 && info.is_some_and(|info| info.upload_mode == "lfs");
-            if let Some(remote_oid) = info.and_then(|info| info.oid.as_deref()) {
+            let lfs = size > 0 && info.upload_mode == "lfs";
+            if let Some(remote_oid) = info.oid.as_deref() {
                 let unchanged = if lfs {
                     remote_oid == sha256
                 } else {
@@ -863,7 +868,7 @@ fn accept_operation(
 }
 
 /// Mirrors `huggingface_hub`'s `_validate_path_in_repo`: drops a leading `/` or `./`, and rejects
-/// paths with `.` or `..` segments or inside a `.git` folder.
+/// paths with `.` or `..` segments or inside a `.git` or `.cache` folder.
 fn normalize_path_in_repo(path_in_repo: &mut String) -> HFResult<()> {
     let without_slash = path_in_repo.strip_prefix('/').unwrap_or(path_in_repo);
     let normalized = without_slash.strip_prefix("./").unwrap_or(without_slash);
@@ -872,9 +877,9 @@ fn normalize_path_in_repo(path_in_repo: &mut String) -> HFResult<()> {
             "invalid path_in_repo {path_in_repo:?}: it must name a file and cannot contain `.` or `..` segments"
         )));
     }
-    if normalized.split('/').any(|segment| segment == ".git") {
+    if let Some(forbidden) = normalized.split('/').find(|segment| FORBIDDEN_FOLDERS.contains(segment)) {
         return Err(HFError::InvalidParameter(format!(
-            "invalid path_in_repo {path_in_repo:?}: cannot upload files inside a `.git` folder"
+            "invalid path_in_repo {path_in_repo:?}: cannot upload files inside a `{forbidden}` folder"
         )));
     }
     let stripped = path_in_repo.len() - normalized.len();
@@ -1066,7 +1071,10 @@ mod tests {
         assert_eq!(normalize("/a/b.txt").unwrap(), "a/b.txt");
         assert_eq!(normalize("./a.txt").unwrap(), "a.txt");
         assert_eq!(normalize("a/.gitattributes").unwrap(), "a/.gitattributes");
+        assert_eq!(normalize("a/.cachex").unwrap(), "a/.cachex");
         for invalid in [
+            ".cache/x",
+            "a/.cache/b",
             "",
             "/",
             ".",
@@ -1131,6 +1139,8 @@ mod tests {
         lfs_paths: Vec<&'static str>,
         /// Transfer chosen by the LFS batch endpoint.
         lfs_transfer: &'static str,
+        /// Paths left out of the `preupload` response.
+        drop_from_preupload: Vec<&'static str>,
         /// Every `preupload` request body received.
         preupload_bodies: Arc<Mutex<Vec<serde_json::Value>>>,
     }
@@ -1146,6 +1156,7 @@ mod tests {
                 lfs_paths: Vec::new(),
                 lfs_transfer: "xet",
                 preupload_bodies: Arc::default(),
+                drop_from_preupload: Vec::new(),
             }
         }
     }
@@ -1158,6 +1169,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .iter()
+                .filter(|file| !self.drop_from_preupload.contains(&file["path"].as_str().unwrap()))
                 .map(|file| {
                     let path = file["path"].as_str().unwrap();
                     serde_json::json!({
@@ -1839,6 +1851,20 @@ mod tests {
         let bodies = preupload_bodies.lock().unwrap().clone();
         assert_eq!(bodies.len(), 1);
         assert_eq!(bodies[0]["gitIgnore"], "*.log\n");
+    }
+
+    #[tokio::test]
+    async fn missing_preupload_entry_is_an_error() {
+        let hub = HubConfig {
+            drop_from_preupload: vec!["f1.txt"],
+            ..HubConfig::default()
+        };
+        let (result, requests, _) = run_upload(file_names(0..3), INITIAL_COMMIT_SIZE_INDEX, hub, upload_params()).await;
+        assert!(
+            matches!(&result, Err(HFError::MalformedResponse { what, .. }) if what.contains("f1.txt")),
+            "{result:?}"
+        );
+        assert_eq!(commit_count(&requests), 0);
     }
 
     #[tokio::test]
