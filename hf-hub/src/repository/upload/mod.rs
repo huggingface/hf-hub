@@ -39,9 +39,7 @@ use sha2::{Digest, Sha256};
 use super::UploadOperation;
 use super::{AddSource, CommitInfo, CommitOperation, HFRepository, RepoTreeEntry, RepoType};
 use crate::client::encode_ref;
-#[cfg(not(target_family = "wasm"))]
-use crate::error::HFError;
-use crate::error::HFResult;
+use crate::error::{HFError, HFResult};
 use crate::progress::{EmitEvent, Progress, UploadEvent};
 use crate::{constants, retry};
 
@@ -143,7 +141,7 @@ impl<T: RepoType> HFRepository<T> {
             },
         };
 
-        let mut ndjson_lines: Vec<Vec<u8>> = Vec::new();
+        let mut body: Vec<u8> = Vec::new();
 
         let mut header_value = serde_json::json!({
             "summary": params.commit_message,
@@ -152,11 +150,10 @@ impl<T: RepoType> HFRepository<T> {
         if let Some(ref parent) = params.parent_commit {
             header_value["parentCommit"] = serde_json::Value::String(parent.clone());
         }
-        let header_line = serde_json::json!({"key": "header", "value": header_value});
-        ndjson_lines.push(serde_json::to_vec(&header_line)?);
+        write_ndjson_line(&mut body, &serde_json::json!({"key": "header", "value": header_value}))?;
 
         for op in params.operations.iter() {
-            let line = match op {
+            match op {
                 CommitOperation::Add { path_in_repo, source } => {
                     if let Some((oid, size)) = lfs_uploaded.get(path_in_repo) {
                         tracing::info!(
@@ -165,37 +162,35 @@ impl<T: RepoType> HFRepository<T> {
                             size,
                             "adding lfsFile entry to commit"
                         );
-                        serde_json::json!({
-                            "key": "lfsFile",
-                            "value": {
-                                "path": path_in_repo,
-                                "algo": "sha256",
-                                "oid": oid,
-                                "size": size,
-                            }
-                        })
+                        write_ndjson_line(
+                            &mut body,
+                            &serde_json::json!({
+                                "key": "lfsFile",
+                                "value": {
+                                    "path": path_in_repo,
+                                    "algo": "sha256",
+                                    "oid": oid,
+                                    "size": size,
+                                }
+                            }),
+                        )?;
                     } else {
                         tracing::info!(path = path_in_repo.as_str(), "adding inline base64 file entry to commit");
-                        Self::inline_base64_entry(path_in_repo, source).await?
+                        write_inline_entry(&mut body, path_in_repo, source).await?;
                     }
                 },
                 CommitOperation::Delete { path_in_repo } => {
-                    serde_json::json!({
-                        "key": "deletedFile",
-                        "value": {"path": path_in_repo}
-                    })
+                    write_ndjson_line(
+                        &mut body,
+                        &serde_json::json!({
+                            "key": "deletedFile",
+                            "value": {"path": path_in_repo}
+                        }),
+                    )?;
                 },
-            };
-            ndjson_lines.push(serde_json::to_vec(&line)?);
+            }
         }
-
-        let body: Vec<u8> = ndjson_lines
-            .into_iter()
-            .flat_map(|mut line| {
-                line.push(b'\n');
-                line
-            })
-            .collect();
+        let body = bytes::Bytes::from(body);
 
         params.progress.emit(UploadEvent::Committing);
 
@@ -224,31 +219,6 @@ impl<T: RepoType> HFRepository<T> {
 
         params.progress.emit(UploadEvent::Complete);
         Ok(response.json().await?)
-    }
-
-    async fn inline_base64_entry(path_in_repo: &str, source: &AddSource) -> HFResult<serde_json::Value> {
-        let content: bytes::Bytes = match source {
-            #[cfg(not(target_family = "wasm"))]
-            AddSource::File(path) => bytes::Bytes::from(std::fs::read(path)?),
-            AddSource::Bytes(bytes) => bytes.clone(),
-            AddSource::Stream(s) => {
-                let mut stream = s.open();
-                let mut buf = bytes::BytesMut::with_capacity(s.size() as usize);
-                while let Some(chunk) = stream.next().await {
-                    buf.extend_from_slice(&chunk?);
-                }
-                buf.freeze()
-            },
-        };
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&content);
-        Ok(serde_json::json!({
-            "key": "file",
-            "value": {
-                "content": b64,
-                "path": path_in_repo,
-                "encoding": "base64",
-            }
-        }))
     }
 
     async fn upload_file_impl(&self, params: UploadFileParams) -> HFResult<CommitInfo> {
@@ -586,6 +556,42 @@ struct LfsBatchResponse {
     transfer: Option<String>,
 }
 
+fn write_ndjson_line(body: &mut Vec<u8>, line: &serde_json::Value) -> HFResult<()> {
+    serde_json::to_writer(&mut *body, line)?;
+    body.push(b'\n');
+    Ok(())
+}
+
+/// Appends a base64 `file` entry, encoding the content straight into `body` (base64 output needs
+/// no JSON escaping) instead of building an intermediate string and JSON value.
+async fn write_inline_entry(body: &mut Vec<u8>, path_in_repo: &str, source: &AddSource) -> HFResult<()> {
+    let content: bytes::Bytes = match source {
+        #[cfg(not(target_family = "wasm"))]
+        AddSource::File(path) => bytes::Bytes::from(tokio::fs::read(path).await?),
+        AddSource::Bytes(bytes) => bytes.clone(),
+        AddSource::Stream(s) => {
+            let mut stream = s.open();
+            let mut buf = bytes::BytesMut::with_capacity(s.size() as usize);
+            while let Some(chunk) = stream.next().await {
+                buf.extend_from_slice(&chunk?);
+            }
+            buf.freeze()
+        },
+    };
+    body.extend_from_slice(br#"{"key":"file","value":{"content":""#);
+    let start = body.len();
+    body.resize(start + base64::encoded_len(content.len(), true).unwrap_or_default(), 0);
+    let written = base64::engine::general_purpose::STANDARD
+        .encode_slice(&content, &mut body[start..])
+        .map_err(|e| HFError::Other(format!("base64 encoding of {path_in_repo} failed: {e}")))?;
+    body.truncate(start + written);
+    body.extend_from_slice(br#"","path":"#);
+    serde_json::to_writer(&mut *body, path_in_repo)?;
+    body.extend_from_slice(br#","encoding":"base64"}}"#);
+    body.push(b'\n');
+    Ok(())
+}
+
 fn hex_encode(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -684,6 +690,25 @@ async fn git_blob_sha1(source: &AddSource, size: u64) -> HFResult<String> {
 #[cfg(test)]
 mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn inline_entry_round_trips() {
+        let mut body = b"header\n".to_vec();
+        super::write_inline_entry(&mut body, "a.txt", &super::AddSource::bytes(b"hello".as_slice()))
+            .await
+            .unwrap();
+        let line = body.strip_prefix(b"header\n".as_slice()).unwrap();
+        assert_eq!(line.last(), Some(&b'\n'));
+        assert_eq!(line.iter().filter(|&&byte| byte == b'\n').count(), 1);
+        let entry: serde_json::Value = serde_json::from_slice(line).unwrap();
+        assert_eq!(
+            entry,
+            serde_json::json!({
+                "key": "file",
+                "value": {"content": "aGVsbG8=", "path": "a.txt", "encoding": "base64"},
+            })
+        );
+    }
 
     #[tokio::test]
     async fn git_blob_sha1_matches_git_hash_object() {
