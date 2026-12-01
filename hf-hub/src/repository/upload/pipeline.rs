@@ -37,6 +37,9 @@ pub(super) type UploadOperationStream = Pin<Box<dyn Stream<Item = HFResult<Uploa
 
 /// Files classified per `preupload` call.
 const PREUPLOAD_BATCH_SIZE: usize = 256;
+/// Description of pull requests opened without one, like `huggingface_hub`'s.
+const DEFAULT_PULL_REQUEST_DESCRIPTION: &str =
+    "Pull Request opened with the [hf-hub Rust library](https://docs.rs/hf-hub)";
 /// Folders no upload may write into, like `huggingface_hub`'s `FORBIDDEN_FOLDERS`.
 const FORBIDDEN_FOLDERS: [&str; 2] = [".git", ".cache"];
 /// Files of a preupload chunk hashed at once.
@@ -790,7 +793,7 @@ impl<T: RepoType> HFRepository<T> {
         let url = format!("{}/discussions", self.hf_client.api_url(self.repo_type.plural(), &self.repo_path()));
         let body = serde_json::json!({
             "title": title.trim(),
-            "description": description.unwrap_or(""),
+            "description": description.map(str::trim).filter(|description| !description.is_empty()).unwrap_or(DEFAULT_PULL_REQUEST_DESCRIPTION),
             "pullRequest": true,
         });
         let response = self
@@ -1142,6 +1145,8 @@ mod tests {
         lfs_transfer: &'static str,
         /// Paths left out of the `preupload` response.
         drop_from_preupload: Vec<&'static str>,
+        /// Every pull request creation body received.
+        discussion_bodies: Arc<Mutex<Vec<serde_json::Value>>>,
         /// Every `preupload` request body received.
         preupload_bodies: Arc<Mutex<Vec<serde_json::Value>>>,
     }
@@ -1157,6 +1162,7 @@ mod tests {
                 lfs_paths: Vec::new(),
                 lfs_transfer: "xet",
                 preupload_bodies: Arc::default(),
+                discussion_bodies: Arc::default(),
                 drop_from_preupload: Vec::new(),
             }
         }
@@ -1264,6 +1270,9 @@ mod tests {
                 } else if request_line.contains("/commits/") {
                     ("200 OK", r#"[{"id":"head0","authors":[],"title":"t","message":"m"}]"#.to_string())
                 } else if request_line.contains("/discussions") {
+                    if let Ok(body) = serde_json::from_slice(request_body) {
+                        config.discussion_bodies.lock().unwrap().push(body);
+                    }
                     ("200 OK", r#"{"num":3}"#.to_string())
                 } else if request_line.contains("/preupload/") {
                     ("200 OK", config.preupload_response(request_body))
@@ -1870,6 +1879,36 @@ mod tests {
     async fn upload_folder_into_subfolder_does_not_forward_gitignore() {
         let gitignores = upload_folder_preupload_gitignores("data").await;
         assert!(gitignores.iter().all(Option::is_none), "{gitignores:?}");
+    }
+
+    async fn pull_request_description(description: Option<&str>) -> serde_json::Value {
+        let hub = HubConfig::default();
+        let discussion_bodies = hub.discussion_bodies.clone();
+        let (endpoint, _, _) = spawn_hub(hub).await;
+        test_client(endpoint)
+            .model("owner", "repo")
+            .upload_operations()
+            .operations(two_file_stream())
+            .create_pr(true)
+            .maybe_commit_description(description)
+            .send()
+            .await
+            .unwrap();
+        let bodies = discussion_bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 1);
+        bodies[0]["description"].clone()
+    }
+
+    #[tokio::test]
+    async fn pull_request_gets_a_default_description() {
+        for description in [None, Some("  ")] {
+            assert_eq!(
+                pull_request_description(description).await,
+                "Pull Request opened with the [hf-hub Rust library](https://docs.rs/hf-hub)",
+                "{description:?}"
+            );
+        }
+        assert_eq!(pull_request_description(Some(" Adds data \n")).await, "Adds data");
     }
 
     #[tokio::test]
