@@ -109,6 +109,8 @@ struct WalkChunk {
 /// remaining entries, sorted by name.
 struct DirFrame {
     relative_dir: String,
+    /// Whether `relative_dir` is the exact (UTF-8) path rather than a lossy rendering of it.
+    exact: bool,
     entries: std::vec::IntoIter<DirEntry>,
 }
 
@@ -132,6 +134,7 @@ impl FolderWalker {
             filter,
             stack: vec![DirFrame {
                 relative_dir: String::new(),
+                exact: true,
                 entries,
             }],
             peeked: None,
@@ -152,6 +155,7 @@ impl FolderWalker {
                 continue;
             };
             let name = entry.file_name();
+            let exact = frame.exact && name.to_str().is_some();
             let name = name.to_string_lossy();
             let relative = if frame.relative_dir.is_empty() {
                 name.into_owned()
@@ -167,9 +171,13 @@ impl FolderWalker {
                 file_type => file_type.map_err(|source| local_io(&path, source))?,
             };
             if file_type.is_dir() {
+                if is_default_ignored_dir(&relative) {
+                    continue;
+                }
                 match read_sorted_dir(&path) {
                     Ok(entries) => self.stack.push(DirFrame {
                         relative_dir: relative,
+                        exact,
                         entries,
                     }),
                     Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -185,6 +193,12 @@ impl FolderWalker {
                 file_type.is_file()
             };
             if is_file && self.filter.is_included(&relative) {
+                if !exact {
+                    return Err(HFError::InvalidParameter(format!(
+                        "cannot upload {}: its path is not valid UTF-8",
+                        path.display()
+                    )));
+                }
                 return Ok(Some(UploadOperation::file(format!("{}{relative}", self.repo_prefix), path)));
             }
         }
@@ -209,6 +223,12 @@ impl FolderWalker {
         };
         WalkChunk { operations, end }
     }
+}
+
+/// Directories whose every file the default ignore patterns exclude, so the walk skips them whole.
+fn is_default_ignored_dir(relative_dir: &str) -> bool {
+    let (parent, name) = relative_dir.rsplit_once('/').unwrap_or(("", relative_dir));
+    name == ".git" || (name == "huggingface" && parent.rsplit('/').next() == Some(".cache"))
 }
 
 fn local_io(path: &Path, source: std::io::Error) -> HFError {
@@ -360,6 +380,65 @@ mod tests {
         std::os::unix::fs::symlink(dir.path().join("missing"), dir.path().join("dangling")).unwrap();
         let filter = PathFilter::new(None, None).unwrap();
         assert_eq!(walk(dir.path(), "", filter), ["link.txt"]);
+    }
+
+    fn try_walk(root: &Path, filter: PathFilter) -> HFResult<Vec<String>> {
+        let mut walker = FolderWalker::new(root, String::new(), filter)?;
+        let mut paths = Vec::new();
+        while let Some(operation) = walker.next_file()? {
+            paths.push(operation.path_in_repo);
+        }
+        Ok(paths)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_utf8_file_name_is_rejected() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub").join(std::ffi::OsStr::from_bytes(b"bad\xff.txt")), b"x").unwrap();
+        let result = try_walk(dir.path(), PathFilter::new(None, None).unwrap());
+        assert!(
+            matches!(&result, Err(HFError::InvalidParameter(message)) if message.contains("bad") && message.contains("UTF-8")),
+            "{result:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_utf8_names_of_filtered_out_files_are_ignored() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bad_dir = dir.path().join(std::ffi::OsStr::from_bytes(b"cache\xff"));
+        std::fs::create_dir(&bad_dir).unwrap();
+        std::fs::write(bad_dir.join("x.tmp"), b"x").unwrap();
+        std::fs::write(dir.path().join(std::ffi::OsStr::from_bytes(b"bad\xff.tmp")), b"x").unwrap();
+        std::fs::write(dir.path().join("keep.txt"), b"x").unwrap();
+        let filter = PathFilter::new(None, Some(&patterns(&["*.tmp"]))).unwrap();
+        assert_eq!(try_walk(dir.path(), filter).unwrap(), ["keep.txt"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_ignored_directories_are_not_descended() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let git_objects = dir.path().join(".git/objects");
+        let hf_cache = dir.path().join("sub/.cache/huggingface");
+        for locked in [&git_objects, &hf_cache] {
+            std::fs::create_dir_all(locked).unwrap();
+            std::fs::write(locked.join("x"), b"x").unwrap();
+        }
+        std::fs::write(dir.path().join("keep.txt"), b"x").unwrap();
+        if !make_unreadable(&git_objects) || !make_unreadable(&hf_cache) {
+            return;
+        }
+        let result = try_walk(dir.path(), PathFilter::new(None, None).unwrap());
+        for locked in [&git_objects, &hf_cache] {
+            std::fs::set_permissions(locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(result.unwrap(), ["keep.txt"]);
     }
 
     /// Makes `path` unreadable, returning false when that has no effect (e.g., when running as root).
