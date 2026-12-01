@@ -17,7 +17,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures::channel::mpsc;
-use futures::{FutureExt, SinkExt, Stream, StreamExt};
+use futures::{FutureExt, SinkExt, Stream, StreamExt, TryStreamExt};
 use globset::GlobSet;
 use serde::Deserialize;
 
@@ -34,6 +34,8 @@ pub(super) type UploadOperationStream = Pin<Box<dyn Stream<Item = HFResult<Uploa
 
 /// Files classified per `preupload` call.
 const PREUPLOAD_BATCH_SIZE: usize = 256;
+/// Files of a preupload chunk hashed at once.
+const HASH_CONCURRENCY: usize = 8;
 /// Files-per-commit ladder; grows after fast full commits, shrinks after slow or failed ones.
 const COMMIT_SIZE_SCALE: [usize; 10] = [20, 50, 75, 100, 125, 200, 250, 400, 600, 1000];
 const INITIAL_COMMIT_SIZE_INDEX: usize = 6;
@@ -519,11 +521,14 @@ impl<T: RepoType> HFRepository<T> {
         if chunk.is_empty() {
             return Ok(Vec::new());
         }
-        let mut prepared: Vec<(UploadOperation, u64, Vec<u8>, String)> = Vec::with_capacity(chunk.len());
-        for operation in chunk.drain(..) {
-            let (size, sample, sha256) = prepare_source(&operation.source).await?;
-            prepared.push((operation, size, sample, sha256));
-        }
+        let prepared: Vec<(UploadOperation, u64, Vec<u8>, String)> = futures::stream::iter(chunk.drain(..))
+            .map(|operation| async move {
+                let (size, sample, sha256) = prepare_source(&operation.source).await?;
+                Ok::<_, HFError>((operation, size, sample, sha256))
+            })
+            .buffered(HASH_CONCURRENCY)
+            .try_collect()
+            .await?;
         let files: Vec<(&str, u64, &[u8])> = prepared
             .iter()
             .map(|(operation, size, sample, _)| (operation.path_in_repo.as_str(), *size, sample.as_slice()))
@@ -1678,6 +1683,83 @@ mod tests {
         let lowered = COMMIT_SIZE_SCALE[initial_index - 1];
         assert_eq!(commit_files(&requests), vec![lowered, files - lowered]);
         assert_eq!(commit_deletes(&requests), vec![0, 1]);
+    }
+
+    /// Stream source whose first read waits until `barrier` is reached by every source sharing it,
+    /// so hashing these sources one at a time never finishes.
+    struct RendezvousFactory {
+        barrier: Arc<tokio::sync::Barrier>,
+        opened: AtomicBool,
+    }
+
+    impl crate::repository::StreamFactory for RendezvousFactory {
+        fn open(&self) -> crate::repository::SourceByteStream {
+            let barrier = (!self.opened.swap(true, Ordering::SeqCst)).then(|| self.barrier.clone());
+            Box::pin(futures::stream::once(async move {
+                if let Some(barrier) = barrier {
+                    barrier.wait().await;
+                }
+                Ok(bytes::Bytes::from_static(b"x"))
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn chunk_sources_are_hashed_concurrently() {
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let (sender, upload, requests, _) = start_tuned_upload(
+            Duration::from_secs(3600),
+            INITIAL_COMMIT_SIZE_INDEX,
+            HubConfig::default(),
+            upload_params(),
+        )
+        .await;
+        for index in 0..2 {
+            let factory = Arc::new(RendezvousFactory {
+                barrier: barrier.clone(),
+                opened: AtomicBool::new(false),
+            });
+            sender
+                .unbounded_send(Ok(UploadOperation::new(
+                    format!("s{index}.bin"),
+                    AddSource::stream(crate::repository::StreamSource::new(factory, 1)),
+                )))
+                .unwrap();
+        }
+        drop(sender);
+        tokio::time::timeout(Duration::from_secs(10), upload)
+            .await
+            .expect("sources were hashed one at a time")
+            .unwrap()
+            .unwrap();
+        assert_eq!(commit_files(&requests), vec![2]);
+    }
+
+    #[tokio::test]
+    async fn classify_chunk_preserves_order_under_concurrent_hashing() {
+        let (sender, upload, _, commit_bodies) = start_tuned_upload(
+            Duration::from_secs(3600),
+            INITIAL_COMMIT_SIZE_INDEX,
+            HubConfig::default(),
+            upload_params(),
+        )
+        .await;
+        let paths: Vec<String> = (0..40).map(|index| format!("f{index:02}.bin")).collect();
+        for (index, path) in paths.iter().enumerate() {
+            let size = if index % 2 == 0 { 1 << 20 } else { 1 };
+            sender
+                .unbounded_send(Ok(UploadOperation::bytes(path.clone(), vec![b'x'; size])))
+                .unwrap();
+        }
+        drop(sender);
+        upload.await.unwrap().unwrap();
+        let committed: Vec<String> = commit_bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|body| entry_paths(body, "file"))
+            .collect();
+        assert_eq!(committed, paths);
     }
 
     #[tokio::test]
