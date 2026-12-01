@@ -287,11 +287,11 @@ pub type SourceByteStream = Pin<Box<dyn Stream<Item = HFResult<Bytes>>>>;
 
 /// Factory that produces a fresh [`SourceByteStream`] each time `open` is called.
 ///
-/// The upload pipeline reads a source up to three times — a small "sample"
-/// prefix for the preupload classification, the full content for the LFS SHA-256
-/// hash, and the full content for the xet upload — so a one-shot stream isn't
-/// enough. Implementations must be cheap to re-open and produce identical bytes
-/// across opens.
+/// Uploads read a source more than once — a small "sample" prefix for the preupload
+/// classification, then the full content for hashing (`create_commit`'s LFS SHA-256, or the
+/// git blob SHA-1 that detects an unchanged regular file) and for the upload itself — so a
+/// one-shot stream isn't enough. Implementations must be cheap to re-open and produce identical
+/// bytes across opens.
 ///
 /// The trait requires `Send + Sync` so that [`AddSource`] (and therefore
 /// `CommitOperation::Add { source }`) can be moved between tasks.

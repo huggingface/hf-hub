@@ -265,13 +265,18 @@ impl AggregatingProgress {
         )
     }
 
-    /// Folds a batch's `content_bytes` (and, for an uploading batch, its transferred bytes) into the base.
+    /// Folds a batch's `content_bytes` (and, for an uploading batch, its transferred bytes) into the base,
+    /// and reports the new totals: the batch's regular files never show up in xet's progress.
     fn finish_batch(&self, id: Option<u64>, content_bytes: u64) {
-        let mut batches = self.batches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(snapshot) = id.and_then(|id| batches.active.remove(&id)) {
-            batches.transfer_base += snapshot.transfer_bytes_completed;
-        }
-        batches.completed_base += content_bytes;
+        let event = {
+            let mut batches = self.batches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(snapshot) = id.and_then(|id| batches.active.remove(&id)) {
+                batches.transfer_base += snapshot.transfer_bytes_completed;
+            }
+            batches.completed_base += content_bytes;
+            self.totals_event(&batches, Vec::new())
+        };
+        self.inner.on_progress(&ProgressEvent::Upload(event));
     }
 
     fn record(&self, id: u64, snapshot: BatchSnapshot, files: &[crate::progress::FileProgress]) {
@@ -281,30 +286,34 @@ impl AggregatingProgress {
                 return;
             };
             *slot = snapshot;
-            let mut totals = BatchSnapshot {
-                bytes_completed: batches.completed_base,
-                transfer_bytes_completed: batches.transfer_base,
-                transfer_bytes: batches.transfer_base,
-                ..BatchSnapshot::default()
-            };
-            for active in batches.active.values() {
-                totals.bytes_completed += active.bytes_completed;
-                totals.transfer_bytes_completed += active.transfer_bytes_completed;
-                totals.transfer_bytes += active.transfer_bytes;
-                totals.bytes_per_sec = sum_rates(totals.bytes_per_sec, active.bytes_per_sec);
-                totals.transfer_bytes_per_sec = sum_rates(totals.transfer_bytes_per_sec, active.transfer_bytes_per_sec);
-            }
-            UploadEvent::Progress {
-                bytes_completed: totals.bytes_completed,
-                total_bytes: self.total_bytes.load(Ordering::Relaxed),
-                bytes_per_sec: totals.bytes_per_sec,
-                transfer_bytes_completed: totals.transfer_bytes_completed,
-                transfer_bytes: totals.transfer_bytes,
-                transfer_bytes_per_sec: totals.transfer_bytes_per_sec,
-                files: files.to_vec(),
-            }
+            self.totals_event(&batches, files.to_vec())
         };
         self.inner.on_progress(&ProgressEvent::Upload(event));
+    }
+
+    fn totals_event(&self, batches: &BatchTotals, files: Vec<crate::progress::FileProgress>) -> UploadEvent {
+        let mut totals = BatchSnapshot {
+            bytes_completed: batches.completed_base,
+            transfer_bytes_completed: batches.transfer_base,
+            transfer_bytes: batches.transfer_base,
+            ..BatchSnapshot::default()
+        };
+        for active in batches.active.values() {
+            totals.bytes_completed += active.bytes_completed;
+            totals.transfer_bytes_completed += active.transfer_bytes_completed;
+            totals.transfer_bytes += active.transfer_bytes;
+            totals.bytes_per_sec = sum_rates(totals.bytes_per_sec, active.bytes_per_sec);
+            totals.transfer_bytes_per_sec = sum_rates(totals.transfer_bytes_per_sec, active.transfer_bytes_per_sec);
+        }
+        UploadEvent::Progress {
+            bytes_completed: totals.bytes_completed,
+            total_bytes: self.total_bytes.load(Ordering::Relaxed),
+            bytes_per_sec: totals.bytes_per_sec,
+            transfer_bytes_completed: totals.transfer_bytes_completed,
+            transfer_bytes: totals.transfer_bytes,
+            transfer_bytes_per_sec: totals.transfer_bytes_per_sec,
+            files,
+        }
     }
 }
 
@@ -503,8 +512,10 @@ impl<T: RepoType> HFRepository<T> {
             committing_emitted: AtomicBool::new(false),
         };
 
-        // Zero buffer: one ready batch may wait while the next one uploads.
-        let (job_sender, job_receiver) = mpsc::channel::<CommitJob>(0);
+        // While the committer finishes one batch, one more queued batch and the one being sent keep uploading
+        // (like `huggingface_hub`'s single-slot queue plus its coordinator's open batch); the coordinator then
+        // waits, which bounds both concurrent uploads and memory.
+        let (job_sender, job_receiver) = mpsc::channel::<CommitJob>(1);
         let coordinator =
             std::pin::pin!(self.coordinate(operations, &context, pending_deletes, params.gitignore, job_sender));
         let committer = std::pin::pin!(self.commit_batches(
@@ -1637,7 +1648,20 @@ mod tests {
         let (_, second) = aggregator.start_batch();
         second.on_progress(&progress_event(20, 10));
         let seen = capture.0.lock().unwrap().clone();
-        assert_eq!(seen, vec![(10, 50, 5, 30), (50, 50, 30, 30), (70, 100, 40, 60)]);
+        assert_eq!(seen, vec![(10, 50, 5, 30), (50, 50, 30, 30), (50, 50, 30, 30), (70, 100, 40, 60)]);
+    }
+
+    #[test]
+    fn finishing_a_batch_reports_its_regular_bytes() {
+        let capture = Arc::new(CaptureProgress::default());
+        let aggregator = Arc::new(AggregatingProgress::new(Progress::from(capture.clone())));
+        aggregator.add_discovered_bytes(80);
+        let (id, batch) = aggregator.start_batch();
+        batch.on_progress(&progress_event(30, 20));
+        aggregator.finish_batch(Some(id), 50);
+        aggregator.finish_batch(None, 30);
+        let seen = capture.0.lock().unwrap().clone();
+        assert_eq!(seen, vec![(30, 80, 20, 30), (50, 80, 20, 20), (80, 80, 20, 20)]);
     }
 
     #[test]
@@ -2163,15 +2187,15 @@ mod tests {
     #[tokio::test]
     async fn lfs_uploads_of_consecutive_batches_run_concurrently() {
         let hub = HubConfig {
-            lfs_paths: vec!["f0.txt", "f20.txt"],
-            xet_token_quorum: 2,
+            lfs_paths: vec!["f0.txt", "f20.txt", "f40.txt"],
+            xet_token_quorum: 3,
             ..HubConfig::default()
         };
         let peak = hub.xet_token_peak.clone();
         let (result, requests, _) =
-            run_upload(file_names(0..2 * COMMIT_SIZE_SCALE[0]), SMALLEST_COMMIT_SIZE_INDEX, hub, upload_params()).await;
+            run_upload(file_names(0..3 * COMMIT_SIZE_SCALE[0]), SMALLEST_COMMIT_SIZE_INDEX, hub, upload_params()).await;
         assert!(result.is_err(), "{result:?}");
-        assert_eq!(peak.load(Ordering::SeqCst), 2, "the second batch's upload did not start during the first's");
+        assert_eq!(peak.load(Ordering::SeqCst), 3, "three batches did not upload at once");
         assert_eq!(commit_count(&requests), 0);
     }
 

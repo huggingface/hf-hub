@@ -30,9 +30,11 @@
 //!   Complete
 //! ```
 //!
-//! `upload_operations` / `upload_folder` may split the upload into several commits. They report
-//! `PullRequestOpened` once when `create_pr` opens a pull request (before its first commit), and
-//! `CommitCompleted` after every commit, including the final one. `Committing` is emitted once:
+//! `upload_operations` / `upload_folder` may split the upload into several commits, and upload the
+//! next batches while one is committed, so `Progress` aggregates every batch in flight. They report
+//! `PullRequestOpened` once when `create_pr` opens a pull request (before its first commit),
+//! `FilesSkipped` whenever unchanged or ignored files are left out, and `CommitCompleted` after every
+//! commit, including the final one. `Committing` is emitted once:
 //! before the final batch's commit(s) when the end of the input is already known, otherwise right
 //! after the last `CommitCompleted`:
 //!
