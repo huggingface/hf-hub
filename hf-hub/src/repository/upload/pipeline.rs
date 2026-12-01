@@ -622,7 +622,7 @@ impl<T: RepoType> HFRepository<T> {
             adds.extend(
                 xet_files
                     .into_iter()
-                    .map(|(path_in_repo, source)| CommitOperation::Add { path_in_repo, source }),
+                    .map(|(path_in_repo, _)| uploaded_lfs_operation(path_in_repo)),
             );
         }
         if let Some(aggregator) = &context.aggregator {
@@ -794,6 +794,16 @@ impl<T: RepoType> HFRepository<T> {
     }
 }
 
+/// Commit operation for a file whose content xet already holds. `create_commit_impl` writes an
+/// `lfsFile` entry from `lfs_uploaded` for it and never reads the source, so the content is
+/// released here instead of being kept alive until the commit lands.
+fn uploaded_lfs_operation(path_in_repo: String) -> CommitOperation {
+    CommitOperation::Add {
+        path_in_repo,
+        source: AddSource::Bytes(bytes::Bytes::new()),
+    }
+}
+
 fn split_into_pieces(mut operations: Vec<CommitOperation>, piece_size: usize) -> Vec<Vec<CommitOperation>> {
     let mut pieces = Vec::with_capacity(operations.len().div_ceil(piece_size));
     while !operations.is_empty() {
@@ -863,6 +873,15 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+
+    #[test]
+    fn uploaded_lfs_operation_holds_no_content() {
+        let CommitOperation::Add { path_in_repo, source } = uploaded_lfs_operation("big.bin".to_string()) else {
+            panic!("expected an add operation");
+        };
+        assert_eq!(path_in_repo, "big.bin");
+        assert!(matches!(source, AddSource::Bytes(bytes) if bytes.is_empty()));
+    }
 
     #[test]
     fn commit_size_starts_at_250() {
