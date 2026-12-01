@@ -567,8 +567,8 @@ impl<T: RepoType> HFRepository<T> {
         Ok(kept)
     }
 
-    /// Upload a batch's LFS files via xet and assemble its commit job. When the Hub does not
-    /// offer xet transfer, LFS files fall back to inline upload, matching `create_commit`.
+    /// Upload a batch's LFS files via xet and assemble its commit job. Fails when the Hub does not
+    /// offer xet transfer rather than inlining LFS content into the commit.
     async fn upload_batch(&self, batch: BatchAccumulator, context: &PipelineContext<'_>) -> HFResult<CommitJob> {
         let duplicates = duplicate_paths(batch.adds.iter().map(|add| add.path_in_repo.as_str()));
         if !duplicates.is_empty() {
@@ -607,20 +607,18 @@ impl<T: RepoType> HFRepository<T> {
             let chosen_transfer = self
                 .post_lfs_batch_info(&self.repo_path(), self.repo_type.url_prefix(), transfer_revision, &objects)
                 .await?;
-            if chosen_transfer.as_deref() == Some("xet") {
-                let batch_progress = context
-                    .aggregator
-                    .clone()
-                    .map(|aggregator| Progress::from(aggregator as Arc<dyn ProgressHandler>));
-                self.xet_upload(&xet_files, context.revision, context.create_pr, &batch_progress)
-                    .await?;
-            } else {
-                tracing::warn!(
-                    ?chosen_transfer,
-                    "LFS batch did not choose xet transfer; LFS files will fall through to inline upload"
-                );
-                lfs_uploaded.clear();
+            if chosen_transfer.as_deref() != Some("xet") {
+                return Err(HFError::Other(format!(
+                    "the Hub offered {chosen_transfer:?} instead of xet for LFS files; upload_operations and \
+                     upload_folder only support xet transfer"
+                )));
             }
+            let batch_progress = context
+                .aggregator
+                .clone()
+                .map(|aggregator| Progress::from(aggregator as Arc<dyn ProgressHandler>));
+            self.xet_upload(&xet_files, context.revision, context.create_pr, &batch_progress)
+                .await?;
             adds.extend(
                 xet_files
                     .into_iter()
@@ -1075,6 +1073,10 @@ mod tests {
         remote_oids: HashMap<String, String>,
         /// Paths `preupload` reports as ignored.
         ignored: Vec<&'static str>,
+        /// Paths `preupload` reports with the `lfs` upload mode.
+        lfs_paths: Vec<&'static str>,
+        /// Transfer chosen by the LFS batch endpoint.
+        lfs_transfer: &'static str,
     }
 
     impl Default for HubConfig {
@@ -1085,6 +1087,8 @@ mod tests {
                 tree: vec!["old.txt"],
                 remote_oids: HashMap::new(),
                 ignored: Vec::new(),
+                lfs_paths: Vec::new(),
+                lfs_transfer: "xet",
             }
         }
     }
@@ -1100,7 +1104,7 @@ mod tests {
                     let path = file["path"].as_str().unwrap();
                     serde_json::json!({
                         "path": path,
-                        "uploadMode": "regular",
+                        "uploadMode": if self.lfs_paths.contains(&path) { "lfs" } else { "regular" },
                         "shouldIgnore": self.ignored.contains(&path),
                         "oid": self.remote_oids.get(path),
                     })
@@ -1192,6 +1196,8 @@ mod tests {
                     ("200 OK", r#"{"num":3}"#.to_string())
                 } else if request_line.contains("/preupload/") {
                     ("200 OK", config.preupload_response(request_body))
+                } else if request_line.contains("/info/lfs/objects/batch") {
+                    ("200 OK", serde_json::json!({ "transfer": config.lfs_transfer }).to_string())
                 } else {
                     ("404 Not Found", r#"{"error":"unexpected request"}"#.to_string())
                 };
@@ -1639,6 +1645,22 @@ mod tests {
         let lowered = COMMIT_SIZE_SCALE[initial_index - 1];
         assert_eq!(commit_files(&requests), vec![lowered, files - lowered]);
         assert_eq!(commit_deletes(&requests), vec![0, 1]);
+    }
+
+    #[tokio::test]
+    async fn upload_without_xet_transfer_fails_before_committing() {
+        let hub = HubConfig {
+            lfs_paths: vec!["big.bin"],
+            lfs_transfer: "basic",
+            ..HubConfig::default()
+        };
+        let (result, requests, _) =
+            run_upload(vec!["big.bin".to_string()], INITIAL_COMMIT_SIZE_INDEX, hub, upload_params()).await;
+        let Err(HFError::Other(message)) = result else {
+            panic!("expected HFError::Other, got {result:?}");
+        };
+        assert!(message.contains("xet"), "{message}");
+        assert_eq!(commit_count(&requests), 0);
     }
 
     #[tokio::test]
