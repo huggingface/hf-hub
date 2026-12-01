@@ -3,7 +3,7 @@
 //! Split into a planning pass that touches nothing and an apply pass that runs with every
 //! doomed blob's lock held. The caller acquires those locks between the two.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::storage;
@@ -13,6 +13,8 @@ use crate::error::{HFError, HFResult};
 /// lock is held and consumed by [`apply`] once they are.
 #[derive(Debug)]
 pub(crate) struct DeletePlan {
+    pub(crate) cache_dir: PathBuf,
+    pub(crate) repo_folder: String,
     pub(crate) repo: PathBuf,
     pub(crate) snapshots_dir: PathBuf,
     pub(crate) snap: PathBuf,
@@ -59,11 +61,12 @@ fn valid_ref_name(name: &str) -> bool {
 }
 
 /// Resolves `revision` to the commit whose snapshot should be deleted. A full commit hash is
-/// used as-is; otherwise `refs/<revision>` is consulted, falling back to treating
-/// `revision` as a snapshot directory name when no such ref exists.
+/// lowercased, matching how snapshots and refs are written, so an uppercase hash can't match
+/// the snapshot on a case-insensitive filesystem while missing its refs; otherwise `refs/<revision>` is consulted,
+/// falling back to treating `revision` as a snapshot directory name when no such ref exists.
 fn resolve_commit(cache_dir: &Path, repo_folder: &str, revision: &str) -> HFResult<String> {
     if storage::is_commit_hash(revision) {
-        return Ok(revision.to_string());
+        return Ok(revision.to_ascii_lowercase());
     }
     if !valid_ref_name(revision) {
         return Err(HFError::InvalidParameter(format!("invalid revision: {revision:?}")));
@@ -122,12 +125,19 @@ fn collect_targets(dir: &Path) -> HashMap<PathBuf, u64> {
     out
 }
 
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
 /// Removes every ref file (recursively, since PR refs nest under `refs/pr/<n>`) whose
 /// trimmed content names `commit`, then any directory under `refs_dir` left empty by that.
-/// Recursion follows only real directories, and only real files (never symlinks) are read
-/// and removed, so a symlink planted under `refs_dir` can't be used to read or delete
-/// something outside the cache.
-fn remove_matching_refs(refs_dir: &Path, commit: &str) -> std::io::Result<()> {
+/// Recursion follows only real directories (including `refs_dir` itself), and only real
+/// files (never symlinks) are read and removed, so a symlink planted in the repo can't be
+/// used to read or delete something outside the cache.
+fn remove_matching_refs(refs_dir: &Path, commit: &str) {
+    if !is_real_dir(refs_dir) {
+        return;
+    }
     let mut stack = vec![refs_dir.to_path_buf()];
     let mut removed = Vec::new();
     while let Some(dir) = stack.pop() {
@@ -146,7 +156,7 @@ fn remove_matching_refs(refs_dir: &Path, commit: &str) -> std::io::Result<()> {
                 continue;
             }
             let path = entry.path();
-            if std::fs::read_to_string(&path).is_ok_and(|c| c.trim() == commit) && try_delete(&path, "ref")? {
+            if std::fs::read_to_string(&path).is_ok_and(|c| c.trim() == commit) && try_delete(&path, "ref") {
                 removed.push(path);
             }
         }
@@ -160,11 +170,14 @@ fn remove_matching_refs(refs_dir: &Path, commit: &str) -> std::io::Result<()> {
             parent = dir.parent();
         }
     }
-    Ok(())
 }
 
-/// Sum of file sizes under `dir`. Neither symlinks nor unreadable entries are followed.
+/// Sum of file sizes under `dir`. Neither symlinks (including `dir` itself) nor unreadable
+/// entries are followed.
 fn dir_size(dir: &Path) -> u64 {
+    if !is_real_dir(dir) {
+        return 0;
+    }
     let mut total = 0;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -184,71 +197,106 @@ fn dir_size(dir: &Path) -> u64 {
     total
 }
 
-/// Removes a file, symlink, or directory tree, returning whether it was removed. Matching
-/// `huggingface_hub`'s `_try_delete_path`, a missing path or a permission error is logged
-/// and skipped; any other I/O error is returned.
-fn try_delete(path: &Path, kind: &'static str) -> std::io::Result<bool> {
+/// Removes a file, symlink, or directory tree, returning whether it was removed. Like
+/// `huggingface_hub`'s `_try_delete_path`, failures are logged and skipped; unlike it, every
+/// I/O error is, not just a missing path or a permission error, since by the time this runs
+/// the snapshot is gone and aborting would strand whatever is left to delete.
+fn try_delete(path: &Path, kind: &'static str) -> bool {
     let result = match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
         Ok(_) => std::fs::remove_file(path),
         Err(e) => Err(e),
     };
     match result {
-        Ok(()) => Ok(true),
+        Ok(()) => true,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             tracing::warn!(kind, path = %path.display(), "couldn't delete: file not found");
-            Ok(false)
+            false
         },
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            tracing::warn!(kind, path = %path.display(), error = %e, "couldn't delete: permission denied");
-            Ok(false)
+        Err(e) => {
+            tracing::warn!(kind, path = %path.display(), error = %e, "couldn't delete");
+            false
         },
-        Err(e) => Err(e),
     }
 }
 
-/// Removes `dir` and returns the number of bytes it held, or `0` if it doesn't exist or
-/// couldn't be removed.
-fn remove_dir_and_size(dir: &Path, kind: &'static str) -> std::io::Result<u64> {
-    if !dir.is_dir() {
-        return Ok(0);
-    }
+/// Removes `dir` and returns the number of bytes it held, or `0` if it isn't a real
+/// directory or couldn't be removed. A symlink in its place is removed without being followed.
+fn remove_dir_and_size(dir: &Path, kind: &'static str) -> u64 {
     let size = dir_size(dir);
-    Ok(if try_delete(dir, kind)? { size } else { 0 })
+    if std::fs::symlink_metadata(dir).is_err() {
+        return 0;
+    }
+    if try_delete(dir, kind) { size } else { 0 }
 }
 
-/// Removes `dir` if it is empty or missing. Returns `false` if it still exists.
-fn remove_empty_dir(dir: &Path) -> bool {
-    match std::fs::remove_dir(dir) {
-        Ok(()) => true,
+fn snapshots_empty(snapshots_dir: &Path) -> bool {
+    match std::fs::read_dir(snapshots_dir) {
+        Ok(mut entries) => entries.next().is_none(),
         Err(e) => e.kind() == std::io::ErrorKind::NotFound,
     }
 }
 
-/// Removes `dir` and every directory nested in it, bottom-up, provided none of them holds
-/// anything but other empty directories. Returns `false` if `dir` still exists.
-fn remove_empty_tree(dir: &Path) -> bool {
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            if is_dir_no_follow(&entry) {
-                remove_empty_tree(&entry.path());
-            }
-        }
+/// Etags of everything under `blobs/`, with `.incomplete` stripped so an in-flight download
+/// maps to the etag lock it holds. A missing `blobs/` yields an empty set.
+fn blob_etags(blobs_dir: &Path) -> std::io::Result<HashSet<String>> {
+    let entries = match std::fs::read_dir(blobs_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(e) => return Err(e),
+    };
+    let mut etags = HashSet::new();
+    for entry in entries {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        let etag = match name.strip_suffix(".incomplete") {
+            Some(stripped) => stripped.to_string(),
+            None => name,
+        };
+        etags.insert(etag);
     }
-    remove_empty_dir(dir)
+    Ok(etags)
 }
 
-/// Removes the repo folder once no snapshot is left, but only if every subdirectory is
-/// empty: a concurrent download may have created `blobs/<etag>.incomplete` or a fresh ref,
-/// and those must survive. Only `remove_dir` is used, never a recursive removal.
-fn remove_repo_if_empty(repo: &Path) -> bool {
-    let snapshots_empty = std::fs::read_dir(repo.join("snapshots")).is_ok_and(|mut it| it.next().is_none());
-    snapshots_empty
-        && remove_empty_dir(&repo.join("blobs"))
-        && remove_empty_tree(&repo.join(".no_exist"))
-        && remove_empty_tree(&repo.join("refs"))
-        && remove_empty_dir(&repo.join("snapshots"))
-        && remove_empty_dir(repo)
+/// Once no snapshot is left, removes the whole repo folder, leftover refs, orphan blobs and
+/// `.no_exist` included, as `huggingface_hub` does. Returns the bytes freed, or `None` if the
+/// folder was kept.
+///
+/// A download holds its etag's lock from writing `blobs/<etag>.incomplete` until its snapshot
+/// pointer exists, so every remaining blob's lock is taken first, without waiting: if any is
+/// held, a download is in flight and the folder is kept. `held` are the etags whose locks the
+/// caller already holds.
+fn remove_repo_if_unused(
+    cache_dir: &Path,
+    repo_folder: &str,
+    repo: &Path,
+    snapshots_dir: &Path,
+    held: &HashSet<String>,
+) -> Option<u64> {
+    if !snapshots_empty(snapshots_dir) {
+        return None;
+    }
+    let blobs_dir = repo.join("blobs");
+    let etags = blob_etags(&blobs_dir).ok()?;
+    let mut guards = Vec::new();
+    for etag in etags.difference(held) {
+        match storage::try_acquire_lock(cache_dir, repo_folder, etag) {
+            Ok(Some(guard)) => guards.push(guard),
+            Ok(None) => {
+                tracing::debug!(repo = %repo.display(), etag, "keeping repo folder: a download is in progress");
+                return None;
+            },
+            Err(e) => {
+                tracing::warn!(repo = %repo.display(), etag, error = %e, "keeping repo folder: couldn't lock blob");
+                return None;
+            },
+        }
+    }
+    // A download may have started a new blob or linked a snapshot while the locks were taken.
+    if !snapshots_empty(snapshots_dir) || !blob_etags(&blobs_dir).is_ok_and(|now| now.is_subset(&etags)) {
+        return None;
+    }
+    let size = dir_size(repo);
+    try_delete(repo, "repo").then_some(size)
 }
 
 /// Paths under `snapshots_dir` (other than `snap` itself) that are still referenced,
@@ -308,6 +356,8 @@ pub(crate) fn plan(cache_dir: &Path, repo_folder: &str, revision: &str) -> HFRes
         .collect();
 
     Ok(DeletePlan {
+        cache_dir: cache_dir.to_path_buf(),
+        repo_folder: repo_folder.to_string(),
         repo,
         snapshots_dir,
         snap,
@@ -324,10 +374,14 @@ pub(crate) fn plan(cache_dir: &Path, repo_folder: &str, revision: &str) -> HFRes
 /// Every etag in [`DeletePlan::doomed_etags`] must be locked by the caller before this
 /// runs, and those locks must stay held until it returns.
 ///
-/// Fails without touching refs or blobs if the snapshot directory can't be fully removed,
-/// so no surviving pointer is left dangling.
+/// Returns [`HFError::LocalEntryNotFound`] if the snapshot is already gone (e.g. a concurrent
+/// deletion of the same revision got there first). Fails without touching refs or blobs if
+/// the snapshot directory can't be fully removed, so no surviving pointer is left dangling.
+/// Past that point, failures to remove refs or blobs are logged and skipped.
 pub(crate) fn apply(plan: DeletePlan) -> HFResult<ApplyOutcome> {
     let DeletePlan {
+        cache_dir,
+        repo_folder,
         repo,
         snapshots_dir,
         snap,
@@ -335,22 +389,32 @@ pub(crate) fn apply(plan: DeletePlan) -> HFResult<ApplyOutcome> {
         doomed,
         snap_canon,
         blobs_dir_canon,
-        doomed_etags: _,
+        doomed_etags,
     } = plan;
+
+    if std::fs::symlink_metadata(&snap).is_err() {
+        return Err(HFError::LocalEntryNotFound {
+            path: snap.display().to_string(),
+        });
+    }
 
     let removal = std::fs::remove_dir_all(&snap);
     if std::fs::symlink_metadata(&snap).is_ok() {
-        let reason = match removal {
-            Err(e) => e.to_string(),
-            Ok(()) => "it reappeared after removal".to_string(),
+        let message = match removal {
+            Err(e) => format!(
+                "could not fully remove snapshot {}: {e}; some of its files may already be gone, but refs and \
+                 blobs were left in place. Fix the directory's permissions and retry",
+                snap.display()
+            ),
+            Ok(()) => format!(
+                "snapshot {} was recreated by a concurrent download right after being removed; refs and blobs \
+                 were left in place",
+                snap.display()
+            ),
         };
-        return Err(HFError::Other(format!(
-            "could not remove snapshot {}: {reason}; its refs and blobs were left untouched, fix the \
-             directory's permissions and retry",
-            snap.display()
-        )));
+        return Err(HFError::Other(message));
     }
-    remove_matching_refs(&repo.join("refs"), &commit)?;
+    remove_matching_refs(&repo.join("refs"), &commit);
 
     // Recompute `keep` now, with every doomed blob's lock held, instead of trusting a set
     // computed before locking. A download that held one of these locks before this deletion
@@ -366,7 +430,7 @@ pub(crate) fn apply(plan: DeletePlan) -> HFResult<ApplyOutcome> {
         if blobs_dir_canon.as_ref().is_some_and(|b| path.starts_with(b)) {
             // Unix: pointer files are symlinks, so `path` is the real blob under `blobs/`,
             // one of `doomed_etags` whose lock the caller holds for the duration of this call.
-            if try_delete(&path, "blob")? {
+            if try_delete(&path, "blob") {
                 freed += size;
             }
         } else if snap_canon.as_ref().is_some_and(|s| path.starts_with(s)) {
@@ -381,16 +445,26 @@ pub(crate) fn apply(plan: DeletePlan) -> HFResult<ApplyOutcome> {
         // (e.g. a symlink escaping the cache) is left untouched and not counted as freed.
     }
 
-    freed += remove_dir_and_size(&repo.join(".no_exist").join(&commit), "no_exist")?;
+    freed += remove_dir_and_size(&repo.join(".no_exist").join(&commit), "no_exist");
 
-    let repo_removed = remove_repo_if_empty(&repo);
+    let held: HashSet<String> = doomed_etags.into_iter().collect();
+    let repo_freed = remove_repo_if_unused(&cache_dir, &repo_folder, &repo, &snapshots_dir, &held);
+    if let Some(size) = repo_freed {
+        freed += size;
+    }
 
-    Ok(ApplyOutcome { freed, repo_removed })
+    Ok(ApplyOutcome {
+        freed,
+        repo_removed: repo_freed.is_some(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::path::{Path, PathBuf};
+
+    use super::{apply, plan, storage, try_delete};
+    use crate::error::HFError;
 
     fn write_symlinked_repo(cache_dir: &Path) -> PathBuf {
         let repo = cache_dir.join("models--o--n");
@@ -423,7 +497,7 @@ mod tests {
     #[test]
     fn try_delete_skips_missing_path() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(!try_delete(&dir.path().join("missing"), "blob").unwrap());
+        assert!(!try_delete(&dir.path().join("missing"), "blob"));
     }
 
     #[cfg(unix)]
@@ -442,7 +516,7 @@ mod tests {
         let still_there = file.exists();
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        assert!(!result.unwrap());
+        assert!(!result);
         assert!(still_there);
     }
 
@@ -574,19 +648,33 @@ mod tests {
         let outcome = apply(plan_result).unwrap();
 
         // On Unix the pointer is a symlink resolving to the blob, which is freed. On Windows it
-        // is a plain copy: its bytes are freed with the snapshot, but the blob it was copied
-        // from is not linked to it and stays, so the repo folder isn't empty and survives.
-        assert_eq!(outcome.freed, 7);
+        // is a plain copy freed with the snapshot, and the blob it was copied from goes with
+        // the repo folder.
         #[cfg(unix)]
-        {
-            assert!(outcome.repo_removed);
-            assert!(!repo.exists());
-        }
+        assert_eq!(outcome.freed, 7);
         #[cfg(not(unix))]
-        {
-            assert!(!outcome.repo_removed);
-            assert!(blobs.join("only").exists());
-        }
+        assert_eq!(outcome.freed, 14);
+        assert!(outcome.repo_removed);
+        assert!(!repo.exists());
+    }
+
+    #[test]
+    fn deleting_last_revision_removes_stale_refs_and_orphan_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("models--o--n");
+        std::fs::create_dir_all(repo.join("snapshots").join("aaa")).unwrap();
+        std::fs::create_dir_all(repo.join("blobs")).unwrap();
+        std::fs::write(repo.join("blobs").join("orphan"), b"12345").unwrap();
+        std::fs::create_dir_all(repo.join("refs")).unwrap();
+        std::fs::write(repo.join("refs").join("main"), "never_downloaded").unwrap();
+        std::fs::create_dir_all(repo.join(".no_exist").join("other")).unwrap();
+        std::fs::write(repo.join(".no_exist").join("other").join("missing.json"), b"").unwrap();
+
+        let outcome = apply(plan(dir.path(), "models--o--n", "aaa").unwrap()).unwrap();
+
+        assert!(outcome.repo_removed);
+        assert!(!repo.exists());
+        assert!(outcome.freed >= 5);
     }
 
     #[test]
@@ -663,6 +751,27 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
+    fn symlinked_refs_and_no_exist_dirs_are_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("models--o--n");
+        std::fs::create_dir_all(repo.join("snapshots").join("aaa")).unwrap();
+        std::fs::create_dir_all(repo.join("snapshots").join("bbb")).unwrap();
+
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("main"), "aaa").unwrap();
+        std::os::unix::fs::symlink(outside.path(), repo.join("refs")).unwrap();
+        std::fs::create_dir_all(repo.join(".no_exist")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), repo.join(".no_exist").join("aaa")).unwrap();
+
+        let outcome = apply(plan(dir.path(), "models--o--n", "aaa").unwrap()).unwrap();
+
+        assert_eq!(outcome.freed, 0);
+        assert!(outside.path().join("main").exists());
+        assert!(!repo.join(".no_exist").join("aaa").exists());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
     fn escaping_symlink_target_survives_and_is_not_counted() {
         let dir = tempfile::tempdir().unwrap();
         let repo = write_symlinked_repo(dir.path());
@@ -680,7 +789,7 @@ mod tests {
     }
 
     #[test]
-    fn deleting_last_revision_keeps_repo_with_incomplete_blob() {
+    fn deleting_last_revision_keeps_repo_with_in_flight_download() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("models--o--n");
         let blobs = repo.join("blobs");
@@ -688,12 +797,62 @@ mod tests {
         let incomplete = blobs.join("inflight.incomplete");
         std::fs::write(&incomplete, b"partial").unwrap();
         std::fs::create_dir_all(repo.join("snapshots").join("aaa")).unwrap();
+        let download_lock = storage::try_acquire_lock(dir.path(), "models--o--n", "inflight")
+            .unwrap()
+            .unwrap();
 
         let outcome = apply(plan(dir.path(), "models--o--n", "aaa").unwrap()).unwrap();
+        drop(download_lock);
 
         assert!(!outcome.repo_removed);
         assert!(incomplete.exists());
         assert!(!repo.join("snapshots").join("aaa").exists());
+    }
+
+    #[test]
+    fn deleting_last_revision_removes_stale_incomplete_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("models--o--n");
+        std::fs::create_dir_all(repo.join("blobs")).unwrap();
+        std::fs::write(repo.join("blobs").join("crashed.incomplete"), b"partial").unwrap();
+        std::fs::create_dir_all(repo.join("snapshots").join("aaa")).unwrap();
+
+        let outcome = apply(plan(dir.path(), "models--o--n", "aaa").unwrap()).unwrap();
+
+        assert!(outcome.repo_removed);
+        assert!(!repo.exists());
+    }
+
+    #[test]
+    fn apply_returns_not_found_when_snapshot_already_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("models--o--n");
+        std::fs::create_dir_all(repo.join("snapshots").join("aaa")).unwrap();
+        std::fs::create_dir_all(repo.join("snapshots").join("bbb")).unwrap();
+
+        let plan_result = plan(dir.path(), "models--o--n", "aaa").unwrap();
+        std::fs::remove_dir(repo.join("snapshots").join("aaa")).unwrap();
+        let err = apply(plan_result).unwrap_err();
+
+        assert!(matches!(err, HFError::LocalEntryNotFound { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn uppercase_commit_hash_deletes_snapshot_and_its_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("models--o--n");
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        std::fs::create_dir_all(repo.join("snapshots").join(commit)).unwrap();
+        std::fs::create_dir_all(repo.join("snapshots").join("bbb")).unwrap();
+        std::fs::create_dir_all(repo.join("refs")).unwrap();
+        std::fs::write(repo.join("refs").join("main"), commit).unwrap();
+
+        let plan_result = plan(dir.path(), "models--o--n", &commit.to_ascii_uppercase()).unwrap();
+        assert_eq!(plan_result.commit, commit);
+        apply(plan_result).unwrap();
+
+        assert!(!repo.join("snapshots").join(commit).exists());
+        assert!(!repo.join("refs").join("main").exists());
     }
 
     #[cfg(unix)]

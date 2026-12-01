@@ -143,11 +143,11 @@ pub enum CacheScanWarning {
 pub struct DeletedRevision {
     /// Bytes actually removed from disk: blobs that became unreferenced by removing this
     /// revision, the revision's `.no_exist` entries, and, where snapshot pointers are plain
-    /// copies rather than symlinks (Windows), the copies themselves. Anything that could not be
-    /// removed (missing, or permission denied) is not counted.
+    /// copies rather than symlinks (Windows), the copies themselves, plus everything left in the
+    /// repo folder when it is removed. Anything that could not be removed is not counted.
     pub freed_size: u64,
-    /// Whether the repo's cache folder was removed because no revisions remained and nothing
-    /// else (an in-progress download, a leftover blob or ref) was left in it.
+    /// Whether the repo's cache folder was removed because no revisions remained and no
+    /// download into it was in progress.
     pub repo_removed: bool,
 }
 
@@ -183,13 +183,19 @@ impl<T: RepoType> HFRepository<T> {
     /// commit through the repo's cached refs. Removes the revision's snapshot directory, every
     /// ref pointing at it, and its `.no_exist` entries, then frees any blob under `blobs/` that
     /// no other cached revision of this repo still references. If this was the last cached
-    /// revision and the repo's cache folder holds nothing else, the folder is removed too and
-    /// [`DeletedRevision::repo_removed`] is `true`.
+    /// revision, the whole repo cache folder is removed (leftover refs and blobs included) and
+    /// [`DeletedRevision::repo_removed`] is `true`, unless a download into that repo is in
+    /// progress, in which case the folder is kept.
+    ///
+    /// Once the snapshot is removed, failures to remove individual refs or blobs are logged
+    /// and skipped rather than returned, so one bad file doesn't strand the rest.
     ///
     /// Returns [`HFError::CacheNotEnabled`] if the client has no local cache,
     /// [`HFError::LocalEntryNotFound`] if `revision` is not cached,
-    /// [`HFError::InvalidParameter`] if `revision` is not a valid commit or ref name, or an
-    /// error, without touching refs or blobs, if the snapshot directory can't be removed.
+    /// [`HFError::InvalidParameter`] if `revision` is not a valid commit or ref name,
+    /// [`HFError::CacheLockTimeout`] if a blob of this revision stays locked by another
+    /// download for longer than the cache lock timeout, or an error, without touching refs or
+    /// blobs, if the snapshot directory can't be removed.
     #[builder(finish_fn = send, derive(Debug, Clone))]
     pub async fn delete_cached_revision(&self, #[builder(into)] revision: String) -> HFResult<DeletedRevision> {
         if !self.hf_client.cache_enabled() {
@@ -216,11 +222,14 @@ impl<T: RepoType> HFRepository<T> {
             guards.push(storage::acquire_lock(&cache_dir, &repo_folder, etag).await?);
         }
 
-        let outcome = tokio::task::spawn_blocking(move || delete::apply(plan))
-            .await
-            .map_err(|e| HFError::Other(format!("delete_cached_revision apply task failed: {e}")))??;
-
-        drop(guards);
+        // The guards move into the blocking task so the locks outlive `apply` even if this
+        // future is dropped: a detached `spawn_blocking` task keeps running to completion.
+        let outcome = tokio::task::spawn_blocking(move || {
+            let _guards = guards;
+            delete::apply(plan)
+        })
+        .await
+        .map_err(|e| HFError::Other(format!("delete_cached_revision apply task failed: {e}")))??;
 
         Ok(DeletedRevision {
             freed_size: outcome.freed,
@@ -246,7 +255,9 @@ mod tests {
     use std::path::Path;
     use std::time::Duration;
 
-    use super::*;
+    use super::storage;
+    use crate::client::HFClient;
+    use crate::error::HFError;
 
     /// Lays out a single cached revision: one blob under `blobs/`, symlinked from a snapshot
     /// pointer named `file.txt`.
