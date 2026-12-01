@@ -1545,15 +1545,16 @@ pub(crate) fn wrap_stream_with_progress(
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     use crate::cache::storage as cache;
-    use crate::progress::{DownloadEvent, FileStatus, ProgressEvent, ProgressHandler};
+    use crate::progress::{DownloadEvent, FileStatus, Progress, ProgressEvent, ProgressHandler};
     use crate::test_support::mock_hub;
-    use crate::{HFClientBuilder, HFError};
+    use crate::{HFClientBuilder, HFError, HFResult};
 
     const TEST_COMMIT: &str = "0123456789012345678901234567890123456789";
     const OLD_COMMIT: &str = "1111111111111111111111111111111111111111";
@@ -2343,46 +2344,43 @@ mod tests {
         assert_ranges(&get_ranges, &[Some("2-17"), Some("7-17")]);
     }
 
-    #[tokio::test]
-    async fn download_to_local_dir_resumes_after_mid_body_drop() {
-        let (endpoint, get_ranges) = start_flaky_file_server(cut_first).await;
+    /// Downloads `model.bin` into a fresh cache (`to_cache`) or local dir, returning the temp dir
+    /// holding both so it outlives the result.
+    async fn download_model_file(
+        endpoint: &str,
+        to_cache: bool,
+        progress: Option<Progress>,
+    ) -> (tempfile::TempDir, HFResult<PathBuf>) {
         let dir = tempfile::tempdir().unwrap();
-
-        let path = flaky_client(&endpoint)
-            .model("owner", "repo")
-            .download_file()
-            .filename("model.bin")
-            .local_dir(dir.path().to_path_buf())
-            .send()
-            .await
-            .expect("download resumes after the drop");
-
-        assert_eq!(std::fs::read(path).unwrap(), FLAKY_BODY);
-        assert_ranges(&get_ranges, &[None, Some("5-")]);
-    }
-
-    #[tokio::test]
-    async fn download_to_cache_resumes_after_mid_body_drop() {
-        let (endpoint, get_ranges) = start_flaky_file_server(cut_first).await;
-        let cache_dir = tempfile::tempdir().unwrap();
         let client = HFClientBuilder::new()
-            .endpoint(&endpoint)
-            .cache_dir(cache_dir.path())
+            .endpoint(endpoint)
+            .cache_dir(dir.path().join("cache"))
             .retry_max_attempts(3)
             .retry_base_delay(std::time::Duration::from_millis(1))
             .build()
             .unwrap();
-
-        let path = client
+        let result = client
             .model("owner", "repo")
             .download_file()
             .filename("model.bin")
+            .maybe_local_dir((!to_cache).then(|| dir.path().join("local")))
+            .maybe_progress(progress)
             .send()
-            .await
-            .expect("download resumes after the drop");
+            .await;
+        (dir, result)
+    }
 
-        assert_eq!(std::fs::read(path).unwrap(), FLAKY_BODY);
-        assert_ranges(&get_ranges, &[None, Some("5-")]);
+    #[tokio::test]
+    async fn file_downloads_resume_after_mid_body_drop() {
+        for to_cache in [false, true] {
+            let (endpoint, get_ranges) = start_flaky_file_server(cut_first).await;
+
+            let (_dir, result) = download_model_file(&endpoint, to_cache, None).await;
+
+            let path = result.unwrap_or_else(|err| panic!("to_cache={to_cache}: download should resume: {err:?}"));
+            assert_eq!(std::fs::read(path).unwrap(), FLAKY_BODY, "to_cache={to_cache}");
+            assert_ranges(&get_ranges, &[None, Some("5-")]);
+        }
     }
 
     fn cut_then_ignore_range(get: usize) -> FlakyReply {
@@ -2396,18 +2394,10 @@ mod tests {
     #[tokio::test]
     async fn download_to_local_dir_starts_over_when_range_is_ignored() {
         let (endpoint, get_ranges) = start_flaky_file_server(cut_then_ignore_range).await;
-        let dir = tempfile::tempdir().unwrap();
 
-        let path = flaky_client(&endpoint)
-            .model("owner", "repo")
-            .download_file()
-            .filename("model.bin")
-            .local_dir(dir.path().to_path_buf())
-            .send()
-            .await
-            .expect("download starts over after the drop");
+        let (_dir, result) = download_model_file(&endpoint, false, None).await;
 
-        assert_eq!(std::fs::read(path).unwrap(), FLAKY_BODY);
+        assert_eq!(std::fs::read(result.expect("download starts over after the drop")).unwrap(), FLAKY_BODY);
         assert_ranges(&get_ranges, &[None, Some("5-")]);
     }
 
@@ -2462,63 +2452,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn download_to_local_dir_rejects_size_mismatch() {
-        let (endpoint, _) = start_flaky_file_server(|_| FlakyReply::Short).await;
-        let dir = tempfile::tempdir().unwrap();
+    async fn file_downloads_reject_size_mismatch() {
+        for to_cache in [false, true] {
+            let (endpoint, _) = start_flaky_file_server(|_| FlakyReply::Short).await;
 
-        let result = flaky_client(&endpoint)
-            .model("owner", "repo")
-            .download_file()
-            .filename("model.bin")
-            .local_dir(dir.path().to_path_buf())
-            .send()
-            .await;
+            let (dir, result) = download_model_file(&endpoint, to_cache, None).await;
 
-        assert!(
-            matches!(
-                &result,
-                Err(HFError::DownloadSizeMismatch {
-                    expected: 20,
-                    actual: 10,
-                    ..
-                })
-            ),
-            "got {result:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn download_to_cache_rejects_size_mismatch() {
-        let (endpoint, _) = start_flaky_file_server(|_| FlakyReply::Short).await;
-        let cache_dir = tempfile::tempdir().unwrap();
-        let client = HFClientBuilder::new()
-            .endpoint(&endpoint)
-            .cache_dir(cache_dir.path())
-            .retry_max_attempts(3)
-            .retry_base_delay(std::time::Duration::from_millis(1))
-            .build()
-            .unwrap();
-
-        let result = client.model("owner", "repo").download_file().filename("model.bin").send().await;
-
-        assert!(
-            matches!(
-                &result,
-                Err(HFError::DownloadSizeMismatch {
-                    expected: 20,
-                    actual: 10,
-                    ..
-                })
-            ),
-            "got {result:?}"
-        );
-        let blobs = cache_dir.path().join("models--owner--repo").join("blobs");
-        let committed: Vec<_> = std::fs::read_dir(&blobs)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .filter(|name| !name.to_string_lossy().ends_with(".incomplete"))
-            .collect();
-        assert!(committed.is_empty(), "short download must not become a blob: {committed:?}");
+            assert!(
+                matches!(
+                    &result,
+                    Err(HFError::DownloadSizeMismatch {
+                        expected: 20,
+                        actual: 10,
+                        ..
+                    })
+                ),
+                "to_cache={to_cache}: got {result:?}"
+            );
+            if to_cache {
+                let blobs = dir.path().join("cache").join("models--owner--repo").join("blobs");
+                let committed: Vec<_> = std::fs::read_dir(&blobs)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .filter(|name| !name.to_string_lossy().ends_with(".incomplete"))
+                    .collect();
+                assert!(committed.is_empty(), "short download must not become a blob: {committed:?}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -2587,10 +2547,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resumed_download_to_bytes_reports_progress_once() {
+    async fn resumed_downloads_report_progress_once() {
         let (endpoint, _) = start_flaky_file_server(cut_first).await;
         let progress = Arc::new(RecordingProgress::default());
-
         flaky_client(&endpoint)
             .model("owner", "repo")
             .download_file_to_bytes()
@@ -2603,23 +2562,11 @@ mod tests {
         assert_eq!(progress.count(|event| matches!(event, DownloadEvent::Start { .. })), 1);
         assert_eq!(progress.count(|event| matches!(event, DownloadEvent::Complete)), 1);
         progress.assert_progress_resumes();
-    }
 
-    #[tokio::test]
-    async fn resumed_download_to_local_dir_reports_progress_once() {
         let (endpoint, _) = start_flaky_file_server(cut_first).await;
-        let dir = tempfile::tempdir().unwrap();
         let progress = Arc::new(RecordingProgress::default());
-
-        flaky_client(&endpoint)
-            .model("owner", "repo")
-            .download_file()
-            .filename("model.bin")
-            .local_dir(dir.path().to_path_buf())
-            .progress(Arc::clone(&progress))
-            .send()
-            .await
-            .expect("download resumes after the drop");
+        let (_dir, result) = download_model_file(&endpoint, false, Some(Arc::clone(&progress).into())).await;
+        result.expect("download resumes after the drop");
 
         assert_eq!(progress.count(|event| matches!(event, DownloadEvent::Start { .. })), 1);
         assert_eq!(progress.count(is_file_started), 1);
