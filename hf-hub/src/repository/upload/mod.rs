@@ -81,6 +81,8 @@ struct UploadOperationsParams {
     delete_patterns: Option<Vec<String>>,
     /// Repository prefix (empty, or ending in `/`) that `delete_patterns` are matched relative to.
     delete_root: String,
+    /// Content of the repository-root `.gitignore` being uploaded, when known before the stream starts.
+    gitignore: Option<String>,
     progress: Option<Progress>,
 }
 
@@ -593,6 +595,17 @@ async fn uploaded_gitignore<'a>(
         .map_err(|_| HFError::InvalidParameter(".gitignore is not valid UTF-8".to_string()))
 }
 
+/// `folder_path/.gitignore`, read before the walk so every preupload carries it, as
+/// `huggingface_hub` does.
+#[cfg(not(target_family = "wasm"))]
+async fn local_gitignore(folder_path: &std::path::Path) -> HFResult<Option<String>> {
+    let path = folder_path.join(".gitignore");
+    if !tokio::fs::metadata(&path).await.is_ok_and(|metadata| metadata.is_file()) {
+        return Ok(None);
+    }
+    uploaded_gitignore(std::iter::once((".gitignore", &AddSource::file(path)))).await
+}
+
 fn write_ndjson_line(body: &mut Vec<u8>, line: &serde_json::Value) -> HFResult<()> {
     serde_json::to_writer(&mut *body, line)?;
     body.push(b'\n');
@@ -956,6 +969,7 @@ impl<T: RepoType> HFRepository<T> {
                 parent_commit,
                 delete_patterns,
                 delete_root: String::new(),
+                gitignore: None,
                 progress,
             },
         ))
@@ -1066,6 +1080,11 @@ impl<T: RepoType> HFRepository<T> {
     ) -> HFResult<CommitInfo> {
         let filter = walk::PathFilter::new(allow_patterns.as_deref(), ignore_patterns.as_deref())?;
         let repo_prefix = walk::repo_prefix(path_in_repo.as_deref());
+        let gitignore = if repo_prefix.is_empty() && filter.is_included(".gitignore") {
+            local_gitignore(&folder_path).await?
+        } else {
+            None
+        };
         let walk_prefix = repo_prefix.clone();
         let add_operations = tokio::task::spawn_blocking(move || -> HFResult<Vec<UploadOperation>> {
             walk::ensure_directory(&folder_path)?;
@@ -1085,6 +1104,7 @@ impl<T: RepoType> HFRepository<T> {
                 parent_commit,
                 delete_patterns,
                 delete_root: repo_prefix,
+                gitignore,
                 progress,
             },
         ))
