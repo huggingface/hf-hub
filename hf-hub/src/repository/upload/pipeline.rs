@@ -6,7 +6,8 @@
 //! each batch's LFS content via xet while a committer commits the previous batch, so transfer and commit
 //! round-trips overlap. Files the Hub reports as unchanged or ignored are dropped before committing. A small
 //! folder lands as a single commit; a large one as several commits. Remote deletes ride the final commit, so
-//! an upload that fails midway never deletes anything. With `create_pr`, the pull request is opened right
+//! an upload that fails midway never deletes anything (`huggingface_hub` instead sends them with the first
+//! commit). With `create_pr`, the pull request is opened right
 //! before the first commit and every commit targets its `refs/pr/N` ref.
 
 use std::borrow::Cow;
@@ -17,12 +18,14 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures::channel::mpsc;
-use futures::{FutureExt, SinkExt, Stream, StreamExt};
+use futures::{FutureExt, SinkExt, Stream, StreamExt, TryStreamExt};
 use globset::GlobSet;
 use serde::Deserialize;
 
 use super::walk::compile_patterns;
-use super::{CreateCommitParams, PreuploadFileInfo, UploadOperationsParams, git_blob_sha1, prepare_source};
+use super::{
+    CreateCommitParams, PreuploadFileInfo, UploadOperationsParams, git_blob_sha1, prepare_source, uploaded_gitignore,
+};
 use crate::constants;
 use crate::error::{HFError, HFResult, NotFoundContext};
 use crate::progress::{EmitEvent, Progress, ProgressEvent, ProgressHandler, UploadEvent};
@@ -34,6 +37,10 @@ pub(super) type UploadOperationStream = Pin<Box<dyn Stream<Item = HFResult<Uploa
 
 /// Files classified per `preupload` call.
 const PREUPLOAD_BATCH_SIZE: usize = 256;
+/// Folders no upload may write into, like `huggingface_hub`'s `FORBIDDEN_FOLDERS`.
+const FORBIDDEN_FOLDERS: [&str; 2] = [".git", ".cache"];
+/// Files of a preupload chunk hashed at once.
+const HASH_CONCURRENCY: usize = 8;
 /// Files-per-commit ladder; grows after fast full commits, shrinks after slow or failed ones.
 const COMMIT_SIZE_SCALE: [usize; 10] = [20, 50, 75, 100, 125, 200, 250, 400, 600, 1000];
 const INITIAL_COMMIT_SIZE_INDEX: usize = 6;
@@ -429,6 +436,7 @@ impl<T: RepoType> HFRepository<T> {
     ) -> HFResult<()> {
         let mut batch = BatchAccumulator::new();
         let mut chunk = Vec::with_capacity(PREUPLOAD_BATCH_SIZE);
+        let mut gitignore = None;
         let mut chunk_started_at = None;
         loop {
             let mut deadline_passed = false;
@@ -473,7 +481,7 @@ impl<T: RepoType> HFRepository<T> {
                     None => {},
                 }
             }
-            let prepared = self.classify_chunk(&mut chunk, context).await?;
+            let prepared = self.classify_chunk(&mut chunk, &mut gitignore, context).await?;
             chunk_started_at = None;
             let prepared_count = prepared.len();
             for (index, add) in prepared.into_iter().enumerate() {
@@ -510,39 +518,57 @@ impl<T: RepoType> HFRepository<T> {
     }
 
     /// Classify (and drain) a chunk of operations via `preupload`, dropping files the Hub ignores or
-    /// already holds with identical content.
+    /// already holds with identical content. A root `.gitignore` in the chunk replaces `gitignore`,
+    /// which is forwarded with this and every later preupload.
     async fn classify_chunk(
         &self,
         chunk: &mut Vec<UploadOperation>,
+        gitignore: &mut Option<String>,
         context: &PipelineContext<'_>,
     ) -> HFResult<Vec<PreparedAdd>> {
         if chunk.is_empty() {
             return Ok(Vec::new());
         }
-        let mut prepared: Vec<(UploadOperation, u64, Vec<u8>, String)> = Vec::with_capacity(chunk.len());
-        for operation in chunk.drain(..) {
-            let (size, sample, sha256) = prepare_source(&operation.source).await?;
-            prepared.push((operation, size, sample, sha256));
+        if let Some(content) = uploaded_gitignore(chunk.iter().map(|op| (op.path_in_repo.as_str(), &op.source))).await?
+        {
+            *gitignore = Some(content);
         }
+        let prepared: Vec<(UploadOperation, u64, Vec<u8>, String)> = futures::stream::iter(chunk.drain(..))
+            .map(|operation| async move {
+                let (size, sample, sha256) = prepare_source(&operation.source).await?;
+                Ok::<_, HFError>((operation, size, sample, sha256))
+            })
+            .buffered(HASH_CONCURRENCY)
+            .try_collect()
+            .await?;
         let files: Vec<(&str, u64, &[u8])> = prepared
             .iter()
             .map(|(operation, size, sample, _)| (operation.path_in_repo.as_str(), *size, sample.as_slice()))
             .collect();
         let preupload_files = self
-            .fetch_upload_modes(&self.repo_path(), self.repo_type.plural(), context.revision, &files, context.create_pr)
+            .fetch_upload_modes(
+                &self.repo_path(),
+                self.repo_type.plural(),
+                context.revision,
+                &files,
+                gitignore.as_deref(),
+                context.create_pr,
+            )
             .await?;
         let preupload_by_path: HashMap<&str, &PreuploadFileInfo> =
             preupload_files.iter().map(|file| (file.path.as_str(), file)).collect();
 
         let mut kept = Vec::with_capacity(prepared.len());
         for (operation, size, _, sha256) in prepared {
-            let info = preupload_by_path.get(operation.path_in_repo.as_str());
-            if info.is_some_and(|info| info.should_ignore) {
+            let info = preupload_by_path.get(operation.path_in_repo.as_str()).ok_or_else(|| {
+                HFError::malformed_response(format!("preupload response has no entry for {}", operation.path_in_repo))
+            })?;
+            if info.should_ignore {
                 tracing::debug!(path = operation.path_in_repo.as_str(), "skipping file ignored by the Hub");
                 continue;
             }
-            let lfs = size > 0 && info.is_some_and(|info| info.upload_mode == "lfs");
-            if let Some(remote_oid) = info.and_then(|info| info.oid.as_deref()) {
+            let lfs = size > 0 && info.upload_mode == "lfs";
+            if let Some(remote_oid) = info.oid.as_deref() {
                 let unchanged = if lfs {
                     remote_oid == sha256
                 } else {
@@ -567,8 +593,8 @@ impl<T: RepoType> HFRepository<T> {
         Ok(kept)
     }
 
-    /// Upload a batch's LFS files via xet and assemble its commit job. When the Hub does not
-    /// offer xet transfer, LFS files fall back to inline upload, matching `create_commit`.
+    /// Upload a batch's LFS files via xet and assemble its commit job. Fails when the Hub does not
+    /// offer xet transfer rather than inlining LFS content into the commit.
     async fn upload_batch(&self, batch: BatchAccumulator, context: &PipelineContext<'_>) -> HFResult<CommitJob> {
         let duplicates = duplicate_paths(batch.adds.iter().map(|add| add.path_in_repo.as_str()));
         if !duplicates.is_empty() {
@@ -607,24 +633,22 @@ impl<T: RepoType> HFRepository<T> {
             let chosen_transfer = self
                 .post_lfs_batch_info(&self.repo_path(), self.repo_type.url_prefix(), transfer_revision, &objects)
                 .await?;
-            if chosen_transfer.as_deref() == Some("xet") {
-                let batch_progress = context
-                    .aggregator
-                    .clone()
-                    .map(|aggregator| Progress::from(aggregator as Arc<dyn ProgressHandler>));
-                self.xet_upload(&xet_files, context.revision, context.create_pr, &batch_progress)
-                    .await?;
-            } else {
-                tracing::warn!(
-                    ?chosen_transfer,
-                    "LFS batch did not choose xet transfer; LFS files will fall through to inline upload"
-                );
-                lfs_uploaded.clear();
+            if chosen_transfer.as_deref() != Some("xet") {
+                return Err(HFError::Other(format!(
+                    "the Hub offered {chosen_transfer:?} instead of xet for LFS files; upload_operations and \
+                     upload_folder only support xet transfer"
+                )));
             }
+            let batch_progress = context
+                .aggregator
+                .clone()
+                .map(|aggregator| Progress::from(aggregator as Arc<dyn ProgressHandler>));
+            self.xet_upload(&xet_files, context.revision, context.create_pr, &batch_progress)
+                .await?;
             adds.extend(
                 xet_files
                     .into_iter()
-                    .map(|(path_in_repo, source)| CommitOperation::Add { path_in_repo, source }),
+                    .map(|(path_in_repo, _)| uploaded_lfs_operation(path_in_repo)),
             );
         }
         if let Some(aggregator) = &context.aggregator {
@@ -796,6 +820,16 @@ impl<T: RepoType> HFRepository<T> {
     }
 }
 
+/// Commit operation for a file whose content xet already holds. `create_commit_impl` writes an
+/// `lfsFile` entry from `lfs_uploaded` for it and never reads the source, so the content is
+/// released here instead of being kept alive until the commit lands.
+fn uploaded_lfs_operation(path_in_repo: String) -> CommitOperation {
+    CommitOperation::Add {
+        path_in_repo,
+        source: AddSource::Bytes(bytes::Bytes::new()),
+    }
+}
+
 fn split_into_pieces(mut operations: Vec<CommitOperation>, piece_size: usize) -> Vec<Vec<CommitOperation>> {
     let mut pieces = Vec::with_capacity(operations.len().div_ceil(piece_size));
     while !operations.is_empty() {
@@ -805,8 +839,9 @@ fn split_into_pieces(mut operations: Vec<CommitOperation>, piece_size: usize) ->
     pieces
 }
 
-/// Commit failures that a smaller commit cannot fix: rejected credentials or permissions, a missing
-/// repository or revision, and conflicting or failed-precondition (e.g., `parent_commit`) commits.
+/// Commit failures that a smaller commit cannot fix: malformed or unprocessable commits, rejected
+/// credentials or permissions, a missing repository or revision, and conflicting or
+/// failed-precondition (e.g., `parent_commit`) commits.
 fn is_non_retryable_commit_error(err: &HFError) -> bool {
     match err {
         HFError::AuthRequired { .. }
@@ -815,7 +850,7 @@ fn is_non_retryable_commit_error(err: &HFError) -> bool {
         | HFError::RevisionNotFound { .. }
         | HFError::EntryNotFound { .. }
         | HFError::Conflict { .. } => true,
-        HFError::Http { context } => matches!(context.status.as_u16(), 401 | 403 | 404 | 409 | 412),
+        HFError::Http { context } => matches!(context.status.as_u16(), 400 | 401 | 403 | 404 | 409 | 412 | 422),
         _ => false,
     }
 }
@@ -833,7 +868,7 @@ fn accept_operation(
 }
 
 /// Mirrors `huggingface_hub`'s `_validate_path_in_repo`: drops a leading `/` or `./`, and rejects
-/// paths with `.` or `..` segments or inside a `.git` folder.
+/// paths with `.` or `..` segments or inside a `.git` or `.cache` folder.
 fn normalize_path_in_repo(path_in_repo: &mut String) -> HFResult<()> {
     let without_slash = path_in_repo.strip_prefix('/').unwrap_or(path_in_repo);
     let normalized = without_slash.strip_prefix("./").unwrap_or(without_slash);
@@ -842,9 +877,9 @@ fn normalize_path_in_repo(path_in_repo: &mut String) -> HFResult<()> {
             "invalid path_in_repo {path_in_repo:?}: it must name a file and cannot contain `.` or `..` segments"
         )));
     }
-    if normalized.split('/').any(|segment| segment == ".git") {
+    if let Some(forbidden) = normalized.split('/').find(|segment| FORBIDDEN_FOLDERS.contains(segment)) {
         return Err(HFError::InvalidParameter(format!(
-            "invalid path_in_repo {path_in_repo:?}: cannot upload files inside a `.git` folder"
+            "invalid path_in_repo {path_in_repo:?}: cannot upload files inside a `{forbidden}` folder"
         )));
     }
     let stripped = path_in_repo.len() - normalized.len();
@@ -864,6 +899,15 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+
+    #[test]
+    fn uploaded_lfs_operation_holds_no_content() {
+        let CommitOperation::Add { path_in_repo, source } = uploaded_lfs_operation("big.bin".to_string()) else {
+            panic!("expected an add operation");
+        };
+        assert_eq!(path_in_repo, "big.bin");
+        assert!(matches!(source, AddSource::Bytes(bytes) if bytes.is_empty()));
+    }
 
     #[test]
     fn commit_size_starts_at_250() {
@@ -1027,7 +1071,10 @@ mod tests {
         assert_eq!(normalize("/a/b.txt").unwrap(), "a/b.txt");
         assert_eq!(normalize("./a.txt").unwrap(), "a.txt");
         assert_eq!(normalize("a/.gitattributes").unwrap(), "a/.gitattributes");
+        assert_eq!(normalize("a/.cachex").unwrap(), "a/.cachex");
         for invalid in [
+            ".cache/x",
+            "a/.cache/b",
             "",
             "/",
             ".",
@@ -1055,9 +1102,22 @@ mod tests {
         assert!(is_non_retryable_commit_error(&HFError::Http {
             context: Box::new(context(412))
         }));
-        assert!(!is_non_retryable_commit_error(&HFError::Http {
-            context: Box::new(context(500))
-        }));
+        for status in [400, 422] {
+            assert!(
+                is_non_retryable_commit_error(&HFError::Http {
+                    context: Box::new(context(status))
+                }),
+                "{status}"
+            );
+        }
+        for status in [413, 500] {
+            assert!(
+                !is_non_retryable_commit_error(&HFError::Http {
+                    context: Box::new(context(status))
+                }),
+                "{status}"
+            );
+        }
         assert!(!is_non_retryable_commit_error(&HFError::Other("timeout".to_string())));
     }
 
@@ -1075,6 +1135,14 @@ mod tests {
         remote_oids: HashMap<String, String>,
         /// Paths `preupload` reports as ignored.
         ignored: Vec<&'static str>,
+        /// Paths `preupload` reports with the `lfs` upload mode.
+        lfs_paths: Vec<&'static str>,
+        /// Transfer chosen by the LFS batch endpoint.
+        lfs_transfer: &'static str,
+        /// Paths left out of the `preupload` response.
+        drop_from_preupload: Vec<&'static str>,
+        /// Every `preupload` request body received.
+        preupload_bodies: Arc<Mutex<Vec<serde_json::Value>>>,
     }
 
     impl Default for HubConfig {
@@ -1085,6 +1153,10 @@ mod tests {
                 tree: vec!["old.txt"],
                 remote_oids: HashMap::new(),
                 ignored: Vec::new(),
+                lfs_paths: Vec::new(),
+                lfs_transfer: "xet",
+                preupload_bodies: Arc::default(),
+                drop_from_preupload: Vec::new(),
             }
         }
     }
@@ -1092,15 +1164,17 @@ mod tests {
     impl HubConfig {
         fn preupload_response(&self, request_body: &[u8]) -> String {
             let request: serde_json::Value = serde_json::from_slice(request_body).unwrap();
+            self.preupload_bodies.lock().unwrap().push(request.clone());
             let files: Vec<serde_json::Value> = request["files"]
                 .as_array()
                 .unwrap()
                 .iter()
+                .filter(|file| !self.drop_from_preupload.contains(&file["path"].as_str().unwrap()))
                 .map(|file| {
                     let path = file["path"].as_str().unwrap();
                     serde_json::json!({
                         "path": path,
-                        "uploadMode": "regular",
+                        "uploadMode": if self.lfs_paths.contains(&path) { "lfs" } else { "regular" },
                         "shouldIgnore": self.ignored.contains(&path),
                         "oid": self.remote_oids.get(path),
                     })
@@ -1192,6 +1266,8 @@ mod tests {
                     ("200 OK", r#"{"num":3}"#.to_string())
                 } else if request_line.contains("/preupload/") {
                     ("200 OK", config.preupload_response(request_body))
+                } else if request_line.contains("/info/lfs/objects/batch") {
+                    ("200 OK", serde_json::json!({ "transfer": config.lfs_transfer }).to_string())
                 } else {
                     ("404 Not Found", r#"{"error":"unexpected request"}"#.to_string())
                 };
@@ -1641,9 +1717,181 @@ mod tests {
         assert_eq!(commit_deletes(&requests), vec![0, 1]);
     }
 
+    /// Stream source whose first read waits until `barrier` is reached by every source sharing it,
+    /// so hashing these sources one at a time never finishes.
+    struct RendezvousFactory {
+        barrier: Arc<tokio::sync::Barrier>,
+        opened: AtomicBool,
+    }
+
+    impl crate::repository::StreamFactory for RendezvousFactory {
+        fn open(&self) -> crate::repository::SourceByteStream {
+            let barrier = (!self.opened.swap(true, Ordering::SeqCst)).then(|| self.barrier.clone());
+            Box::pin(futures::stream::once(async move {
+                if let Some(barrier) = barrier {
+                    barrier.wait().await;
+                }
+                Ok(bytes::Bytes::from_static(b"x"))
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn chunk_sources_are_hashed_concurrently() {
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let (sender, upload, requests, _) = start_tuned_upload(
+            Duration::from_secs(3600),
+            INITIAL_COMMIT_SIZE_INDEX,
+            HubConfig::default(),
+            upload_params(),
+        )
+        .await;
+        for index in 0..2 {
+            let factory = Arc::new(RendezvousFactory {
+                barrier: barrier.clone(),
+                opened: AtomicBool::new(false),
+            });
+            sender
+                .unbounded_send(Ok(UploadOperation::new(
+                    format!("s{index}.bin"),
+                    AddSource::stream(crate::repository::StreamSource::new(factory, 1)),
+                )))
+                .unwrap();
+        }
+        drop(sender);
+        tokio::time::timeout(Duration::from_secs(10), upload)
+            .await
+            .expect("sources were hashed one at a time")
+            .unwrap()
+            .unwrap();
+        assert_eq!(commit_files(&requests), vec![2]);
+    }
+
+    #[tokio::test]
+    async fn classify_chunk_preserves_order_under_concurrent_hashing() {
+        let (sender, upload, _, commit_bodies) = start_tuned_upload(
+            Duration::from_secs(3600),
+            INITIAL_COMMIT_SIZE_INDEX,
+            HubConfig::default(),
+            upload_params(),
+        )
+        .await;
+        let paths: Vec<String> = (0..40).map(|index| format!("f{index:02}.bin")).collect();
+        for (index, path) in paths.iter().enumerate() {
+            let size = if index % 2 == 0 { 1 << 20 } else { 1 };
+            sender
+                .unbounded_send(Ok(UploadOperation::bytes(path.clone(), vec![b'x'; size])))
+                .unwrap();
+        }
+        drop(sender);
+        upload.await.unwrap().unwrap();
+        let committed: Vec<String> = commit_bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|body| entry_paths(body, "file"))
+            .collect();
+        assert_eq!(committed, paths);
+    }
+
+    async fn preupload_gitignores(operations: Vec<UploadOperation>) -> Vec<Option<String>> {
+        let hub = HubConfig::default();
+        let preupload_bodies = hub.preupload_bodies.clone();
+        let (sender, upload, _, _) =
+            start_tuned_upload(Duration::from_secs(3600), INITIAL_COMMIT_SIZE_INDEX, hub, upload_params()).await;
+        for operation in operations {
+            sender.unbounded_send(Ok(operation)).unwrap();
+        }
+        drop(sender);
+        upload.await.unwrap().unwrap();
+        let bodies = preupload_bodies.lock().unwrap().clone();
+        assert!(!bodies.is_empty());
+        bodies
+            .iter()
+            .map(|body| body.get("gitIgnore").map(|value| value.as_str().unwrap().to_string()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn uploaded_gitignore_is_forwarded_to_preupload() {
+        let gitignores = preupload_gitignores(vec![
+            UploadOperation::bytes(".gitignore", b"*.log\n".as_slice()),
+            UploadOperation::bytes("a.txt", b"a".as_slice()),
+        ])
+        .await;
+        assert!(gitignores.iter().all(|gitignore| gitignore.as_deref() == Some("*.log\n")), "{gitignores:?}");
+    }
+
+    #[tokio::test]
+    async fn preupload_omits_gitignore_when_not_uploaded() {
+        let gitignores = preupload_gitignores(vec![
+            UploadOperation::bytes("sub/.gitignore", b"*.log\n".as_slice()),
+            UploadOperation::bytes("a.txt", b"a".as_slice()),
+        ])
+        .await;
+        assert!(gitignores.iter().all(Option::is_none), "{gitignores:?}");
+    }
+
+    #[tokio::test]
+    async fn create_commit_forwards_gitignore_to_preupload() {
+        let hub = HubConfig::default();
+        let preupload_bodies = hub.preupload_bodies.clone();
+        let (endpoint, _, _) = spawn_hub(hub).await;
+        test_client(endpoint)
+            .model("owner", "repo")
+            .create_commit()
+            .operations(vec![
+                CommitOperation::add_bytes(".gitignore", b"*.log\n".as_slice()),
+                CommitOperation::add_bytes("a.txt", b"a".as_slice()),
+            ])
+            .commit_message("c")
+            .send()
+            .await
+            .unwrap();
+        let bodies = preupload_bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["gitIgnore"], "*.log\n");
+    }
+
+    #[tokio::test]
+    async fn missing_preupload_entry_is_an_error() {
+        let hub = HubConfig {
+            drop_from_preupload: vec!["f1.txt"],
+            ..HubConfig::default()
+        };
+        let (result, requests, _) = run_upload(file_names(0..3), INITIAL_COMMIT_SIZE_INDEX, hub, upload_params()).await;
+        assert!(
+            matches!(&result, Err(HFError::MalformedResponse { what, .. }) if what.contains("f1.txt")),
+            "{result:?}"
+        );
+        assert_eq!(commit_count(&requests), 0);
+    }
+
+    #[tokio::test]
+    async fn upload_without_xet_transfer_fails_before_committing() {
+        let hub = HubConfig {
+            lfs_paths: vec!["big.bin"],
+            lfs_transfer: "basic",
+            ..HubConfig::default()
+        };
+        let (result, requests, _) =
+            run_upload(vec!["big.bin".to_string()], INITIAL_COMMIT_SIZE_INDEX, hub, upload_params()).await;
+        let Err(HFError::Other(message)) = result else {
+            panic!("expected HFError::Other, got {result:?}");
+        };
+        assert!(message.contains("xet"), "{message}");
+        assert_eq!(commit_count(&requests), 0);
+    }
+
     #[tokio::test]
     async fn non_retryable_commit_error_is_returned_without_resplitting() {
-        for reject_status in ["403 Forbidden", "409 Conflict", "412 Precondition Failed"] {
+        for reject_status in [
+            "400 Bad Request",
+            "403 Forbidden",
+            "409 Conflict",
+            "412 Precondition Failed",
+            "422 Unprocessable Entity",
+        ] {
             let hub = HubConfig {
                 rejected_commits: 1,
                 reject_status,

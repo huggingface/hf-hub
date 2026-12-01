@@ -39,9 +39,7 @@ use sha2::{Digest, Sha256};
 use super::UploadOperation;
 use super::{AddSource, CommitInfo, CommitOperation, HFRepository, RepoTreeEntry, RepoType};
 use crate::client::encode_ref;
-#[cfg(not(target_family = "wasm"))]
-use crate::error::HFError;
-use crate::error::HFResult;
+use crate::error::{HFError, HFResult};
 use crate::progress::{EmitEvent, Progress, UploadEvent};
 use crate::{constants, retry};
 
@@ -143,7 +141,7 @@ impl<T: RepoType> HFRepository<T> {
             },
         };
 
-        let mut ndjson_lines: Vec<Vec<u8>> = Vec::new();
+        let mut body: Vec<u8> = Vec::new();
 
         let mut header_value = serde_json::json!({
             "summary": params.commit_message,
@@ -152,11 +150,10 @@ impl<T: RepoType> HFRepository<T> {
         if let Some(ref parent) = params.parent_commit {
             header_value["parentCommit"] = serde_json::Value::String(parent.clone());
         }
-        let header_line = serde_json::json!({"key": "header", "value": header_value});
-        ndjson_lines.push(serde_json::to_vec(&header_line)?);
+        write_ndjson_line(&mut body, &serde_json::json!({"key": "header", "value": header_value}))?;
 
         for op in params.operations.iter() {
-            let line = match op {
+            match op {
                 CommitOperation::Add { path_in_repo, source } => {
                     if let Some((oid, size)) = lfs_uploaded.get(path_in_repo) {
                         tracing::info!(
@@ -165,37 +162,35 @@ impl<T: RepoType> HFRepository<T> {
                             size,
                             "adding lfsFile entry to commit"
                         );
-                        serde_json::json!({
-                            "key": "lfsFile",
-                            "value": {
-                                "path": path_in_repo,
-                                "algo": "sha256",
-                                "oid": oid,
-                                "size": size,
-                            }
-                        })
+                        write_ndjson_line(
+                            &mut body,
+                            &serde_json::json!({
+                                "key": "lfsFile",
+                                "value": {
+                                    "path": path_in_repo,
+                                    "algo": "sha256",
+                                    "oid": oid,
+                                    "size": size,
+                                }
+                            }),
+                        )?;
                     } else {
                         tracing::info!(path = path_in_repo.as_str(), "adding inline base64 file entry to commit");
-                        Self::inline_base64_entry(path_in_repo, source).await?
+                        write_inline_entry(&mut body, path_in_repo, source).await?;
                     }
                 },
                 CommitOperation::Delete { path_in_repo } => {
-                    serde_json::json!({
-                        "key": "deletedFile",
-                        "value": {"path": path_in_repo}
-                    })
+                    write_ndjson_line(
+                        &mut body,
+                        &serde_json::json!({
+                            "key": "deletedFile",
+                            "value": {"path": path_in_repo}
+                        }),
+                    )?;
                 },
-            };
-            ndjson_lines.push(serde_json::to_vec(&line)?);
+            }
         }
-
-        let body: Vec<u8> = ndjson_lines
-            .into_iter()
-            .flat_map(|mut line| {
-                line.push(b'\n');
-                line
-            })
-            .collect();
+        let body = bytes::Bytes::from(body);
 
         params.progress.emit(UploadEvent::Committing);
 
@@ -224,31 +219,6 @@ impl<T: RepoType> HFRepository<T> {
 
         params.progress.emit(UploadEvent::Complete);
         Ok(response.json().await?)
-    }
-
-    async fn inline_base64_entry(path_in_repo: &str, source: &AddSource) -> HFResult<serde_json::Value> {
-        let content: bytes::Bytes = match source {
-            #[cfg(not(target_family = "wasm"))]
-            AddSource::File(path) => bytes::Bytes::from(std::fs::read(path)?),
-            AddSource::Bytes(bytes) => bytes.clone(),
-            AddSource::Stream(s) => {
-                let mut stream = s.open();
-                let mut buf = bytes::BytesMut::with_capacity(s.size() as usize);
-                while let Some(chunk) = stream.next().await {
-                    buf.extend_from_slice(&chunk?);
-                }
-                buf.freeze()
-            },
-        };
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&content);
-        Ok(serde_json::json!({
-            "key": "file",
-            "value": {
-                "content": b64,
-                "path": path_in_repo,
-                "encoding": "base64",
-            }
-        }))
     }
 
     async fn upload_file_impl(&self, params: UploadFileParams) -> HFResult<CommitInfo> {
@@ -365,6 +335,8 @@ impl<T: RepoType> HFRepository<T> {
             file_infos.push(((*path_in_repo).clone(), size, sample, sha256_oid, source));
         }
 
+        let gitignore = uploaded_gitignore(add_ops.iter().map(|(path, source)| (path.as_str(), *source))).await?;
+
         // Step 2: Call preupload endpoint to classify files as "lfs" or "regular"
         tracing::info!("calling preupload endpoint to classify {} files", file_infos.len());
         let preupload_files = self
@@ -376,6 +348,7 @@ impl<T: RepoType> HFRepository<T> {
                     .iter()
                     .map(|(path, size, sample, _, _)| (path.as_str(), *size, sample.as_slice()))
                     .collect::<Vec<_>>(),
+                gitignore.as_deref(),
                 params.create_pr,
             )
             .await?;
@@ -414,6 +387,7 @@ impl<T: RepoType> HFRepository<T> {
         api_segment: &str,
         revision: &str,
         files: &[(&str, u64, &[u8])],
+        gitignore: Option<&str>,
         create_pr: bool,
     ) -> HFResult<Vec<PreuploadFileInfo>> {
         let url = format!("{}/preupload/{}", self.hf_client.api_url(api_segment, repo_id), encode_ref(revision));
@@ -429,7 +403,10 @@ impl<T: RepoType> HFRepository<T> {
             })
             .collect();
 
-        let body = serde_json::json!({ "files": files_payload });
+        let mut body = serde_json::json!({ "files": files_payload });
+        if let Some(gitignore) = gitignore {
+            body["gitIgnore"] = serde_json::Value::from(gitignore);
+        }
 
         let headers = self.hf_client.auth_headers();
         let response = retry::retry(self.hf_client.retry_config(), || {
@@ -586,6 +563,60 @@ struct LfsBatchResponse {
     transfer: Option<String>,
 }
 
+async fn read_source_bytes(source: &AddSource) -> HFResult<bytes::Bytes> {
+    Ok(match source {
+        #[cfg(not(target_family = "wasm"))]
+        AddSource::File(path) => bytes::Bytes::from(tokio::fs::read(path).await?),
+        AddSource::Bytes(bytes) => bytes.clone(),
+        AddSource::Stream(s) => {
+            let mut stream = s.open();
+            let mut buf = bytes::BytesMut::with_capacity(s.size() as usize);
+            while let Some(chunk) = stream.next().await {
+                buf.extend_from_slice(&chunk?);
+            }
+            buf.freeze()
+        },
+    })
+}
+
+/// Content of the repository-root `.gitignore` among `operations`, which the Hub applies to the
+/// preupload's `shouldIgnore` checks in place of the hosted one.
+async fn uploaded_gitignore<'a>(
+    mut operations: impl Iterator<Item = (&'a str, &'a AddSource)>,
+) -> HFResult<Option<String>> {
+    let Some((_, source)) = operations.find(|(path_in_repo, _)| *path_in_repo == ".gitignore") else {
+        return Ok(None);
+    };
+    let content = read_source_bytes(source).await?;
+    String::from_utf8(content.to_vec())
+        .map(Some)
+        .map_err(|_| HFError::InvalidParameter(".gitignore is not valid UTF-8".to_string()))
+}
+
+fn write_ndjson_line(body: &mut Vec<u8>, line: &serde_json::Value) -> HFResult<()> {
+    serde_json::to_writer(&mut *body, line)?;
+    body.push(b'\n');
+    Ok(())
+}
+
+/// Appends a base64 `file` entry, encoding the content straight into `body` (base64 output needs
+/// no JSON escaping) instead of building an intermediate string and JSON value.
+async fn write_inline_entry(body: &mut Vec<u8>, path_in_repo: &str, source: &AddSource) -> HFResult<()> {
+    let content = read_source_bytes(source).await?;
+    body.extend_from_slice(br#"{"key":"file","value":{"content":""#);
+    let start = body.len();
+    body.resize(start + base64::encoded_len(content.len(), true).unwrap_or_default(), 0);
+    let written = base64::engine::general_purpose::STANDARD
+        .encode_slice(&content, &mut body[start..])
+        .map_err(|e| HFError::Other(format!("base64 encoding of {path_in_repo} failed: {e}")))?;
+    body.truncate(start + written);
+    body.extend_from_slice(br#"","path":"#);
+    serde_json::to_writer(&mut *body, path_in_repo)?;
+    body.extend_from_slice(br#","encoding":"base64"}}"#);
+    body.push(b'\n');
+    Ok(())
+}
+
 fn hex_encode(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -686,6 +717,25 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     #[tokio::test]
+    async fn inline_entry_round_trips() {
+        let mut body = b"header\n".to_vec();
+        super::write_inline_entry(&mut body, "a.txt", &super::AddSource::bytes(b"hello".as_slice()))
+            .await
+            .unwrap();
+        let line = body.strip_prefix(b"header\n".as_slice()).unwrap();
+        assert_eq!(line.last(), Some(&b'\n'));
+        assert_eq!(line.iter().filter(|&&byte| byte == b'\n').count(), 1);
+        let entry: serde_json::Value = serde_json::from_slice(line).unwrap();
+        assert_eq!(
+            entry,
+            serde_json::json!({
+                "key": "file",
+                "value": {"content": "aGVsbG8=", "path": "a.txt", "encoding": "base64"},
+            })
+        );
+    }
+
+    #[tokio::test]
     async fn git_blob_sha1_matches_git_hash_object() {
         for (content, expected) in [
             (b"x".as_slice(), "c1b0730e0133447badcfd47fd144e254807b06e1"),
@@ -718,7 +768,7 @@ mod tests {
             .build()
             .unwrap()
             .model("owner", "repo")
-            .fetch_upload_modes("owner/repo", "models", "main", &[], true)
+            .fetch_upload_modes("owner/repo", "models", "main", &[], None, true)
             .await
             .unwrap();
 
@@ -863,6 +913,9 @@ impl<T: RepoType> HFRepository<T> {
     /// - `parent_commit`: expected parent commit SHA, checked on the first commit only.
     /// - `delete_patterns`: globs of remote files (full repository paths) to delete in the final commit.
     /// - `progress`: optional progress handler.
+    ///
+    /// A repository-root `.gitignore` in the stream is forwarded to the Hub's ignore checks from the
+    /// preupload batch it arrives in onward; files classified before it use the hosted `.gitignore`.
     #[cfg(not(target_family = "wasm"))]
     #[builder(finish_fn = send)]
     pub async fn upload_operations<S>(
@@ -948,10 +1001,14 @@ impl<T: RepoType> HFRepository<T> {
     /// character classes, etc.), where `*` also matches `/` and a trailing `/` (e.g., `logs/`) matches
     /// everything below that directory. Backslashes in patterns are treated as path separators. Path
     /// strings are forward-slash-joined regardless of platform. An invalid pattern fails with
-    /// [`crate::HFError::InvalidParameter`] before any request is made.
+    /// [`crate::HFError::InvalidParameter`] before any request is made. Unlike `huggingface_hub`'s
+    /// `fnmatch`, `**/x` also matches a root-level `x`, `{a,b}` is an alternation, `[^x]` is a
+    /// negated class, and an unclosed `[` is an error rather than a literal.
     ///
-    /// `.git` and `.cache/huggingface` folders are always skipped. Symlinks to files are uploaded
-    /// with the target's content; symlinks to directories are not followed.
+    /// `.git` and `.cache/huggingface` folders are always skipped; any other file inside a `.git` or
+    /// `.cache` folder fails the upload with [`crate::HFError::InvalidParameter`], as in
+    /// `huggingface_hub`. Symlinks to files are uploaded with the target's content; symlinks to
+    /// directories are not followed.
     ///
     /// # Parameters
     ///
