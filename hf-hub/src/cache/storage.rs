@@ -35,6 +35,20 @@ pub(crate) async fn acquire_lock(cache_dir: &Path, repo_folder: &str, etag: &str
     Ok(CacheLock { _file: lock })
 }
 
+/// Non-blocking [`acquire_lock`]: returns `Ok(None)` when another holder has the lock.
+pub(crate) fn try_acquire_lock(cache_dir: &Path, repo_folder: &str, etag: &str) -> std::io::Result<Option<CacheLock>> {
+    let path = lock_path(cache_dir, repo_folder, etag);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = File::create(&path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(CacheLock { _file: file })),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
 pub(crate) async fn write_ref(
     cache_dir: &Path,
     repo_folder: &str,

@@ -64,6 +64,10 @@ name = "diff"
 path = "diff.rs"
 
 [[example]]
+name = "cache"
+path = "cache.rs"
+
+[[example]]
 name = "blocking_read"
 path = "blocking_read.rs"
 required-features = ["blocking"]
@@ -81,4 +85,9 @@ required-features = ["blocking"]
 [[example]]
 name = "blocking_spaces"
 path = "blocking_spaces.rs"
+required-features = ["blocking"]
+
+[[example]]
+name = "blocking_cache"
+path = "blocking_cache.rs"
 required-features = ["blocking"]
