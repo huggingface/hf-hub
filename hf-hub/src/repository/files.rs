@@ -222,23 +222,10 @@ impl CommitOperation {
     }
 }
 
-/// File added by [`HFRepository::upload_operations`].
-///
-/// Unlike [`CommitOperation`], it can only add or replace a file: remote deletions go through the
-/// `delete_patterns` argument instead.
-///
-/// ```rust,no_run
-/// use hf_hub::repository::UploadOperation;
-///
-/// let ops = vec![
-///     UploadOperation::file("model.safetensors", "/local/path/model.safetensors"),
-///     UploadOperation::bytes("config.json", br#"{"vocab_size":50257}"#.as_slice()),
-/// ];
-/// # let _ = ops;
-/// ```
+/// File added by [`HFRepository::upload_folder`]'s multi-commit pipeline.
 #[cfg(not(target_family = "wasm"))]
 #[derive(Debug, Clone)]
-pub struct UploadOperation {
+pub(crate) struct UploadOperation {
     /// Destination path within the repository.
     pub path_in_repo: String,
     /// Source of the uploaded contents.
@@ -261,6 +248,7 @@ impl UploadOperation {
     }
 
     /// Upload operation backed by in-memory bytes. See [`CommitOperation::add_bytes`].
+    #[cfg(test)]
     pub fn bytes(path_in_repo: impl Into<String>, source: impl Into<Bytes>) -> Self {
         Self::new(path_in_repo, AddSource::bytes(source))
     }

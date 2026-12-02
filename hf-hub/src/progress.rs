@@ -30,11 +30,11 @@
 //!   Complete
 //! ```
 //!
-//! `upload_operations` / `upload_folder` may split the upload into several commits, and upload the
-//! next batches while one is committed, so `Progress` aggregates every batch in flight. They report
-//! `PullRequestOpened` once when `create_pr` opens a pull request (before its first commit),
-//! `FilesSkipped` whenever unchanged or ignored files are left out, and `CommitCompleted` after every
-//! commit, including the final one. `Committing` is emitted once:
+//! `upload_folder` may split the upload into several commits, and upload the next batches while one
+//! is committed, so `Progress` aggregates every batch in flight. It reports `PullRequestOpened` once
+//! when `create_pr` opens a pull request (before its first commit), `FilesSkipped` whenever unchanged
+//! or ignored files are left out, and `CommitCompleted` after every commit, including the final one.
+//! `Committing` is emitted once:
 //! before the final batch's commit(s) when the end of the input is already known, otherwise right
 //! after the last `CommitCompleted`:
 //!
@@ -232,7 +232,7 @@ pub enum ProgressEvent {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum UploadEvent {
-    /// Upload has begun. For `upload_operations` / `upload_folder`, operations are discovered
+    /// Upload has begun. For `upload_folder`, operations are discovered
     /// incrementally, so both totals are `0` here and `Progress::total_bytes` grows instead.
     Start {
         /// Number of files the operation will upload (excludes deletes and other
@@ -258,7 +258,7 @@ pub enum UploadEvent {
         /// Logical content bytes processed so far across all files.
         bytes_completed: u64,
         /// Total logical content bytes for the operation (matches `Start.total_bytes`, except for
-        /// `upload_operations` / `upload_folder`, where it grows as operations are discovered).
+        /// `upload_folder`, where it grows as operations are discovered).
         total_bytes: u64,
         /// Rate of logical content processing in bytes/sec. `None` during warm-up.
         bytes_per_sec: Option<f64>,
@@ -274,12 +274,12 @@ pub enum UploadEvent {
 
     /// Emitted once, immediately before the commit API call. Signals that all byte
     /// transfer is done; the call itself is silent until `Complete`. For a multi-commit
-    /// `upload_operations` / `upload_folder`, emitted once: before the final batch is committed
+    /// `upload_folder`, emitted once: before the final batch is committed
     /// when the end of the input is already known, otherwise after the last
     /// [`CommitCompleted`](Self::CommitCompleted).
     Committing,
 
-    /// Emitted by `upload_operations` / `upload_folder` with `create_pr` once the pull request is
+    /// Emitted by `upload_folder` with `create_pr` once the pull request is
     /// opened, before anything is committed to it. If the upload later fails, the pull request stays
     /// open with the commits that landed; resume into it with `revision = "refs/pr/{pr_num}"`.
     PullRequestOpened {
@@ -289,7 +289,7 @@ pub enum UploadEvent {
         pr_url: String,
     },
 
-    /// Emitted by `upload_operations` / `upload_folder` after each of its commits lands, including the final one.
+    /// Emitted by `upload_folder` after each of its commits lands, including the final one.
     /// Large folders are uploaded as several commits; this reports each as it completes.
     CommitCompleted {
         /// 0-based index of the commit that just landed.
@@ -298,7 +298,7 @@ pub enum UploadEvent {
         commit_oid: Option<String>,
     },
 
-    /// Emitted by `upload_operations` / `upload_folder` when files are left out of the upload: `unchanged` files
+    /// Emitted by `upload_folder` when files are left out of the upload: `unchanged` files
     /// already match the remote content, `ignored` files are excluded by the repository's `.gitignore` rules.
     /// Counts are per event; sum them for the upload's totals.
     FilesSkipped {
