@@ -280,6 +280,20 @@ pub enum HFError {
         url: Option<String>,
     },
 
+    /// A downloaded file's size does not match the size the Hub announced, usually because of
+    /// network issues during the transfer. Retrying with `force_download` fetches it again.
+    #[error(
+        "Consistency check failed: {path} should be {expected} bytes but {actual} were downloaded; retry with force_download"
+    )]
+    DownloadSizeMismatch {
+        /// Repo-relative path of the file.
+        path: String,
+        /// Size announced by the Hub.
+        expected: u64,
+        /// Bytes actually downloaded.
+        actual: u64,
+    },
+
     /// Catch-all error for cases that do not fit another variant.
     #[error("{0}")]
     Other(String),
