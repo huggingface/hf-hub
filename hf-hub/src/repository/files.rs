@@ -222,6 +222,48 @@ impl CommitOperation {
     }
 }
 
+/// File added by [`HFRepository::upload_folder`]'s multi-commit pipeline.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Debug, Clone)]
+pub(crate) struct UploadOperation {
+    /// Destination path within the repository.
+    pub path_in_repo: String,
+    /// Source of the uploaded contents.
+    pub source: AddSource,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl UploadOperation {
+    /// Upload operation for any [`AddSource`].
+    pub fn new(path_in_repo: impl Into<String>, source: AddSource) -> Self {
+        Self {
+            path_in_repo: path_in_repo.into(),
+            source,
+        }
+    }
+
+    /// Upload operation backed by a local file path. See [`CommitOperation::add_file`].
+    pub fn file(path_in_repo: impl Into<String>, source: impl Into<PathBuf>) -> Self {
+        Self::new(path_in_repo, AddSource::file(source))
+    }
+
+    /// Upload operation backed by in-memory bytes. See [`CommitOperation::add_bytes`].
+    #[cfg(test)]
+    pub fn bytes(path_in_repo: impl Into<String>, source: impl Into<Bytes>) -> Self {
+        Self::new(path_in_repo, AddSource::bytes(source))
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl From<UploadOperation> for CommitOperation {
+    fn from(operation: UploadOperation) -> Self {
+        CommitOperation::Add {
+            path_in_repo: operation.path_in_repo,
+            source: operation.source,
+        }
+    }
+}
+
 /// Stream of byte chunks produced by a [`StreamSource`].
 ///
 /// `Send` on native targets; the bound is dropped on wasm, where streams

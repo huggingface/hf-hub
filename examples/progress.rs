@@ -75,12 +75,22 @@ impl ProgressHandler for PrintProgressHandler {
                         println!("    {}: {pct}% ({}/{}) [{status}]", f.filename, f.bytes_completed, f.total_bytes);
                     }
                 },
+                UploadEvent::CommitCompleted {
+                    commit_index,
+                    commit_oid,
+                } => {
+                    println!("  Commit {} landed ({commit_oid:?})", commit_index + 1);
+                },
+                UploadEvent::PullRequestOpened { pr_num, pr_url } => {
+                    println!("  Opened pull request #{pr_num}: {pr_url}");
+                },
                 UploadEvent::Committing => {
                     println!("  Phase: committing");
                 },
                 UploadEvent::Complete => {
                     println!("Upload complete.");
                 },
+                _ => {},
             },
         }
     }
