@@ -273,27 +273,28 @@ impl AggregatingProgress {
     /// Folds a batch's `content_bytes` (and, for an uploading batch, its transferred bytes) into the base,
     /// and reports the new totals: the batch's regular files never show up in xet's progress.
     fn finish_batch(&self, id: Option<u64>, content_bytes: u64) {
-        let event = {
-            let mut batches = self.batches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(snapshot) = id.and_then(|id| batches.active.remove(&id)) {
-                batches.transfer_base += snapshot.transfer_bytes_completed;
-            }
-            batches.completed_base += content_bytes;
-            self.totals_event(&batches, Vec::new())
-        };
-        self.inner.on_progress(&ProgressEvent::Upload(event));
+        let mut batches = self.batches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(snapshot) = id.and_then(|id| batches.active.remove(&id)) {
+            batches.transfer_base += snapshot.transfer_bytes_completed;
+        }
+        batches.completed_base += content_bytes;
+        self.emit_totals(&batches, Vec::new());
     }
 
     fn record(&self, id: u64, snapshot: BatchSnapshot, files: &[crate::progress::FileProgress]) {
-        let event = {
-            let mut batches = self.batches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(slot) = batches.active.get_mut(&id) else {
-                return;
-            };
-            *slot = snapshot;
-            self.totals_event(&batches, files.to_vec())
+        let mut batches = self.batches.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(slot) = batches.active.get_mut(&id) else {
+            return;
         };
-        self.inner.on_progress(&ProgressEvent::Upload(event));
+        *slot = snapshot;
+        self.emit_totals(&batches, files.to_vec());
+    }
+
+    /// Reports the current totals. Called with the batch lock held, so concurrent batches' totals
+    /// reach the handler in the order they were computed and never go backwards.
+    fn emit_totals(&self, batches: &BatchTotals, files: Vec<crate::progress::FileProgress>) {
+        self.inner
+            .on_progress(&ProgressEvent::Upload(self.totals_event(batches, files)));
     }
 
     fn totals_event(&self, batches: &BatchTotals, files: Vec<crate::progress::FileProgress>) -> UploadEvent {
@@ -1631,6 +1632,49 @@ mod tests {
             transfer_bytes_per_sec: None,
             files: vec![],
         })
+    }
+
+    /// Records each event's `bytes_completed` when its delivery returns. The first delivery waits for
+    /// `release` (or a timeout) after signalling `started`, so a later event can try to overtake it.
+    struct SlowFirstDelivery {
+        delivered: Mutex<Vec<u64>>,
+        started: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl ProgressHandler for SlowFirstDelivery {
+        fn on_progress(&self, event: &ProgressEvent) {
+            let ProgressEvent::Upload(UploadEvent::Progress { bytes_completed, .. }) = event else {
+                return;
+            };
+            let started = self.started.lock().unwrap().take();
+            if let Some(started) = started {
+                started.send(()).unwrap();
+                let release = self.release.lock().unwrap().take().unwrap();
+                let _ = release.recv_timeout(Duration::from_millis(300));
+            }
+            self.delivered.lock().unwrap().push(*bytes_completed);
+        }
+    }
+
+    #[test]
+    fn aggregated_progress_of_concurrent_batches_is_delivered_in_order() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let handler = Arc::new(SlowFirstDelivery {
+            delivered: Mutex::default(),
+            started: Mutex::new(Some(started_tx)),
+            release: Mutex::new(Some(release_rx)),
+        });
+        let aggregator = Arc::new(AggregatingProgress::new(Progress::from(handler.clone())));
+        let (_, first) = aggregator.start_batch();
+        let (_, second) = aggregator.start_batch();
+        let first_delivery = std::thread::spawn(move || first.on_progress(&progress_event(10, 0)));
+        started_rx.recv().unwrap();
+        second.on_progress(&progress_event(20, 0));
+        release_tx.send(()).ok();
+        first_delivery.join().unwrap();
+        assert_eq!(*handler.delivered.lock().unwrap(), vec![10, 30]);
     }
 
     #[test]
