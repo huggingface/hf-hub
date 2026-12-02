@@ -724,7 +724,10 @@ impl<T: RepoType> HFRepository<T> {
                             return Err(err);
                         }
                         context.commit_size.record_failure();
-                        deletes = operations.split_off(add_count);
+                        let failed_deletes = operations.split_off(add_count);
+                        if !failed_deletes.is_empty() {
+                            deletes = failed_deletes;
+                        }
                         tracing::warn!(
                             files = add_count,
                             retry_commit_size = context.commit_size.current(),
@@ -1660,7 +1663,7 @@ mod tests {
     #[tokio::test]
     async fn failed_commit_is_resplit_at_lowered_target_with_deletes_in_last_piece() {
         let hub = HubConfig {
-            rejected_commits: 1,
+            rejected_commits: 2,
             reject_status: "500 Internal Server Error",
             ..HubConfig::default()
         };
@@ -1673,8 +1676,9 @@ mod tests {
         let (result, requests, _) = run_upload(file_names(0..files), initial_index, hub, params).await;
         result.unwrap();
         let lowered = COMMIT_SIZE_SCALE[initial_index - 1];
-        assert_eq!(commit_files(&requests), vec![lowered, files - lowered]);
-        assert_eq!(commit_deletes(&requests), vec![0, 1]);
+        let lowest = COMMIT_SIZE_SCALE[initial_index - 2];
+        assert_eq!(commit_files(&requests), vec![lowest, lowest, lowered - 2 * lowest, files - lowered]);
+        assert_eq!(commit_deletes(&requests), vec![0, 0, 0, 1]);
     }
 
     /// Stream source whose first read waits until `barrier` is reached by every source sharing it,
