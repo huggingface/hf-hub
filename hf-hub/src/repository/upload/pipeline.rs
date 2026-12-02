@@ -50,8 +50,8 @@ const FORBIDDEN_FOLDERS: [&str; 2] = [".git", ".cache"];
 /// commit, which `huggingface_hub` also accepts.
 const COMMIT_RETRY_BASE_DELAY: Duration = Duration::from_millis(500);
 const COMMIT_RETRY_MAX_DELAY: Duration = Duration::from_secs(8);
-/// Files of a preupload chunk sampled at once.
-const SAMPLE_CONCURRENCY: usize = 8;
+/// Files of a preupload chunk read at once, for its preupload sample or its git blob sha1.
+const SOURCE_READ_CONCURRENCY: usize = 8;
 /// Files-per-commit ladder; grows after fast full commits, shrinks after slow or failed ones.
 const COMMIT_SIZE_SCALE: [usize; 10] = [20, 50, 75, 100, 125, 200, 250, 400, 600, 1000];
 const INITIAL_COMMIT_SIZE_INDEX: usize = 6;
@@ -361,6 +361,12 @@ impl ProgressHandler for BatchProgress {
             ProgressEvent::Download(_) => self.aggregator.inner.on_progress(event),
         }
     }
+}
+
+/// Why a classified file is left out of the upload.
+enum Skipped {
+    Unchanged,
+    Ignored,
 }
 
 /// An LFS file of a batch whose xet upload is in flight.
@@ -697,7 +703,7 @@ impl<T: RepoType> HFRepository<T> {
                 let (size, sample) = prepare_sample(&operation.source).await?;
                 Ok::<_, HFError>((operation, size, sample))
             })
-            .buffered(SAMPLE_CONCURRENCY)
+            .buffered(SOURCE_READ_CONCURRENCY)
             .try_collect()
             .await?;
         let files: Vec<(&str, u64, &[u8])> = prepared
@@ -717,33 +723,48 @@ impl<T: RepoType> HFRepository<T> {
         let preupload_by_path: HashMap<&str, &PreuploadFileInfo> =
             preupload_files.iter().map(|file| (file.path.as_str(), file)).collect();
 
-        let mut kept = Vec::with_capacity(prepared.len());
+        let classified: Vec<Result<PreparedAdd, Skipped>> = futures::stream::iter(prepared)
+            .map(|(operation, size, _)| {
+                let info = preupload_by_path.get(operation.path_in_repo.as_str()).copied();
+                async move {
+                    let info = info.ok_or_else(|| {
+                        HFError::malformed_response(format!(
+                            "preupload response has no entry for {}",
+                            operation.path_in_repo
+                        ))
+                    })?;
+                    if info.should_ignore {
+                        tracing::debug!(path = operation.path_in_repo.as_str(), "skipping file ignored by the Hub");
+                        return Ok(Err(Skipped::Ignored));
+                    }
+                    let lfs = size > 0 && info.upload_mode == "lfs";
+                    if !lfs
+                        && let Some(remote_oid) = info.oid.as_deref()
+                        && remote_oid == git_blob_sha1(&operation.source, size).await?
+                    {
+                        tracing::debug!(path = operation.path_in_repo.as_str(), "skipping unchanged file");
+                        return Ok(Err(Skipped::Unchanged));
+                    }
+                    Ok::<_, HFError>(Ok(PreparedAdd {
+                        path_in_repo: operation.path_in_repo,
+                        source: operation.source,
+                        size,
+                        remote_oid: info.oid.clone().filter(|_| lfs),
+                        lfs,
+                    }))
+                }
+            })
+            .buffered(SOURCE_READ_CONCURRENCY)
+            .try_collect()
+            .await?;
+        let mut kept = Vec::with_capacity(classified.len());
         let (mut unchanged, mut ignored) = (0, 0);
-        for (operation, size, _) in prepared {
-            let info = preupload_by_path.get(operation.path_in_repo.as_str()).ok_or_else(|| {
-                HFError::malformed_response(format!("preupload response has no entry for {}", operation.path_in_repo))
-            })?;
-            if info.should_ignore {
-                tracing::debug!(path = operation.path_in_repo.as_str(), "skipping file ignored by the Hub");
-                ignored += 1;
-                continue;
+        for outcome in classified {
+            match outcome {
+                Ok(add) => kept.push(add),
+                Err(Skipped::Unchanged) => unchanged += 1,
+                Err(Skipped::Ignored) => ignored += 1,
             }
-            let lfs = size > 0 && info.upload_mode == "lfs";
-            if !lfs
-                && let Some(remote_oid) = info.oid.as_deref()
-                && remote_oid == git_blob_sha1(&operation.source, size).await?
-            {
-                tracing::debug!(path = operation.path_in_repo.as_str(), "skipping unchanged file");
-                unchanged += 1;
-                continue;
-            }
-            kept.push(PreparedAdd {
-                path_in_repo: operation.path_in_repo,
-                source: operation.source,
-                size,
-                remote_oid: info.oid.clone().filter(|_| lfs),
-                lfs,
-            });
         }
         report_skipped(context.progress, unchanged, ignored);
         if let Some(aggregator) = &context.aggregator {
@@ -1927,16 +1948,18 @@ mod tests {
         assert_eq!(commit_deletes(&requests), vec![0, 1]);
     }
 
-    /// Stream source whose first read waits until `barrier` is reached by every source sharing it,
-    /// so sampling these sources one at a time never finishes.
+    /// Stream source whose `blocking_open`-th read (0-based) waits until `barrier` is reached by every
+    /// source sharing it, so reading these sources one at a time never finishes.
     struct RendezvousFactory {
         barrier: Arc<tokio::sync::Barrier>,
-        opened: AtomicBool,
+        blocking_open: usize,
+        opens: AtomicUsize,
     }
 
     impl crate::repository::StreamFactory for RendezvousFactory {
         fn open(&self) -> crate::repository::SourceByteStream {
-            let barrier = (!self.opened.swap(true, Ordering::SeqCst)).then(|| self.barrier.clone());
+            let barrier =
+                (self.opens.fetch_add(1, Ordering::SeqCst) == self.blocking_open).then(|| self.barrier.clone());
             Box::pin(futures::stream::once(async move {
                 if let Some(barrier) = barrier {
                     barrier.wait().await;
@@ -1946,20 +1969,17 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn chunk_sources_are_sampled_concurrently() {
+    /// Uploads two rendezvous sources that block on their `blocking_open`-th read, failing if those
+    /// reads happen one at a time.
+    async fn upload_rendezvous_sources(blocking_open: usize, hub: HubConfig) {
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
-        let (sender, upload, requests, _) = start_tuned_upload(
-            Duration::from_secs(3600),
-            INITIAL_COMMIT_SIZE_INDEX,
-            HubConfig::default(),
-            upload_params(),
-        )
-        .await;
+        let (sender, upload, requests, _) =
+            start_tuned_upload(Duration::from_secs(3600), INITIAL_COMMIT_SIZE_INDEX, hub, upload_params()).await;
         for index in 0..2 {
             let factory = Arc::new(RendezvousFactory {
                 barrier: barrier.clone(),
-                opened: AtomicBool::new(false),
+                blocking_open,
+                opens: AtomicUsize::new(0),
             });
             sender
                 .unbounded_send(Ok(UploadOperation::new(
@@ -1971,10 +1991,24 @@ mod tests {
         drop(sender);
         tokio::time::timeout(Duration::from_secs(10), upload)
             .await
-            .expect("sources were sampled one at a time")
+            .expect("sources were read one at a time")
             .unwrap()
             .unwrap();
         assert_eq!(commit_files(&requests), vec![2]);
+    }
+
+    #[tokio::test]
+    async fn chunk_sources_are_sampled_concurrently() {
+        upload_rendezvous_sources(0, HubConfig::default()).await;
+    }
+
+    #[tokio::test]
+    async fn regular_files_are_hashed_concurrently_for_the_unchanged_check() {
+        let hub = HubConfig {
+            remote_oids: ["s0.bin", "s1.bin"].map(|path| (path.to_string(), "0".repeat(40))).into(),
+            ..HubConfig::default()
+        };
+        upload_rendezvous_sources(1, hub).await;
     }
 
     #[tokio::test]
