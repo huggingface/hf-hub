@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 #[allow(unused_imports)] // used by intra-doc links
 use super::HFRepository;
 use crate::constants;
-use crate::error::HFResult;
+use crate::error::{HFError, HFResult};
 
 /// LFS metadata attached to a repository file, when the file is stored in Git LFS.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,7 +85,7 @@ pub struct FileMetadataInfo {
     /// Xet content hash if the file is stored in Xet (from the `X-Xet-Hash` header).
     pub xet_hash: Option<String>,
     /// File size in bytes. Falls back to `0` if neither `X-Linked-Size` nor `Content-Length`
-    /// is present on the response.
+    /// is present on the response; for Xet files a missing size is an error instead.
     pub file_size: u64,
     /// Final URL the HEAD request resolved to after redirects (Hub URL or CDN). `None` when no
     /// redirect was followed and the request URL itself was not preserved.
@@ -371,6 +371,19 @@ pub(crate) fn extract_file_size(response: &reqwest::Response) -> Option<u64> {
         .and_then(|v| v.parse().ok())
 }
 
+/// File size for a file that will be downloaded through Xet.
+///
+/// Xet downloads need the size up front, so a missing or invalid `X-Linked-Size` header on a
+/// Xet file is a malformed response rather than a `0` fallback: the Xet client bounds the
+/// reconstruction by the given size, so a fabricated `0` would silently produce an empty file.
+pub(crate) fn extract_xet_file_size(response: &reqwest::Response, filename: &str) -> HFResult<u64> {
+    extract_file_size(response).ok_or_else(|| missing_xet_file_size_error(filename, response.url().to_string()))
+}
+
+pub(crate) fn missing_xet_file_size_error(filename: &str, url: impl Into<String>) -> HFError {
+    HFError::malformed_response_at(format!("missing or invalid X-Linked-Size header for xet file {filename}"), url)
+}
+
 pub(crate) fn extract_xet_hash(response: &reqwest::Response) -> Option<String> {
     response
         .headers()
@@ -391,7 +404,10 @@ pub(super) fn matches_any_glob(patterns: &[String], path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{BlobSecurityInfo, CommitInfo, FileMetadataInfo, RepoTreeEntry, extract_file_size};
+    use super::{
+        BlobSecurityInfo, CommitInfo, FileMetadataInfo, RepoTreeEntry, extract_file_size, extract_xet_file_size,
+    };
+    use crate::error::HFError;
 
     fn response_with(status: u16, headers: &[(&str, &str)]) -> reqwest::Response {
         let mut builder = http::Response::builder().status(status);
@@ -432,6 +448,37 @@ mod tests {
     fn extract_file_size_does_not_fallback_when_linked_size_is_invalid() {
         let resp = response_with(200, &[("x-linked-size", "invalid"), ("content-length", "341")]);
         assert_eq!(extract_file_size(&resp), None);
+    }
+
+    #[test]
+    fn extract_xet_file_size_rejects_redirect_without_linked_size() {
+        let resp = response_with(302, &[("x-xet-hash", "abc"), ("content-length", "341")]);
+        let result = extract_xet_file_size(&resp, "model.bin");
+        assert!(
+            matches!(&result, Err(HFError::MalformedResponse { what, .. }) if what.contains("X-Linked-Size") && what.contains("model.bin")),
+            "unexpected result: {result:?}"
+        );
+    }
+
+    #[test]
+    fn extract_xet_file_size_rejects_invalid_linked_size() {
+        let resp = response_with(302, &[("x-xet-hash", "abc"), ("x-linked-size", "invalid")]);
+        let result = extract_xet_file_size(&resp, "model.bin");
+        assert!(matches!(result, Err(HFError::MalformedResponse { .. })), "unexpected result: {result:?}");
+    }
+
+    #[test]
+    fn extract_xet_file_size_uses_linked_size_on_redirect() {
+        let resp = response_with(302, &[("x-xet-hash", "abc"), ("x-linked-size", "818")]);
+        let result = extract_xet_file_size(&resp, "model.bin");
+        assert!(matches!(result, Ok(818)), "unexpected result: {result:?}");
+    }
+
+    #[test]
+    fn extract_xet_file_size_uses_content_length_on_success() {
+        let resp = response_with(200, &[("x-xet-hash", "abc"), ("content-length", "818")]);
+        let result = extract_xet_file_size(&resp, "model.bin");
+        assert!(matches!(result, Ok(818)), "unexpected result: {result:?}");
     }
 
     #[test]

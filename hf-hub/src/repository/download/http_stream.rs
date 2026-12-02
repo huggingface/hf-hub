@@ -1,6 +1,5 @@
 use std::io;
 use std::ops::Range;
-use std::time::Duration;
 
 use futures::StreamExt;
 use reqwest::header::{
@@ -95,7 +94,7 @@ pub(super) fn resume(
     requested: Option<&Range<u64>>,
     request: impl Fn() -> RequestBuilder + Send + Sync + 'static,
     max_attempts: usize,
-    delays: impl Iterator<Item = Duration> + Send + 'static,
+    delays: retry::RetryDelays,
 ) -> HFByteStream {
     let range = ResumeRange::new(&response, requested);
     let stream = Box::pin(response.bytes_stream());
