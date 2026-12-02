@@ -35,6 +35,7 @@ use crate::progress::{EmitEvent, Progress, ProgressEvent, ProgressHandler, Uploa
 use crate::repository::{
     AddSource, CommitInfo, CommitOperation, HFRepository, RepoTreeEntry, RepoType, UploadOperation,
 };
+use crate::retry::RetryConfig;
 
 pub(super) type UploadOperationStream = Pin<Box<dyn Stream<Item = HFResult<UploadOperation>> + Send>>;
 
@@ -45,6 +46,11 @@ const DEFAULT_PULL_REQUEST_DESCRIPTION: &str =
     "Pull Request opened with the [hf-hub Rust library](https://docs.rs/hf-hub)";
 /// Folders no upload may write into, like `huggingface_hub`'s `FORBIDDEN_FOLDERS`.
 const FORBIDDEN_FOLDERS: [&str; 2] = [".git", ".cache"];
+/// Commit retries back off like `huggingface_hub`'s `http_backoff`: waits start near 1s and are
+/// capped at 8s. A replayed commit whose first attempt landed after all makes an empty duplicate
+/// commit, which `huggingface_hub` also accepts.
+const COMMIT_RETRY_BASE_DELAY: Duration = Duration::from_millis(500);
+const COMMIT_RETRY_MAX_DELAY: Duration = Duration::from_secs(8);
 /// Files of a preupload chunk sampled at once.
 const SAMPLE_CONCURRENCY: usize = 8;
 /// Files-per-commit ladder; grows after fast full commits, shrinks after slow or failed ones.
@@ -873,6 +879,7 @@ impl<T: RepoType> HFRepository<T> {
                         parent_commit: state.parent_for_next_commit().map(str::to_owned),
                         progress: None,
                         pre_uploaded_lfs: Some(&lfs_uploaded),
+                        retry_config: Some(commit_retry_config(self.hf_client.retry_config())),
                     })
                     .await;
                 let info = match result {
@@ -992,6 +999,14 @@ fn uploaded_lfs_operation(path_in_repo: String) -> CommitOperation {
 fn report_skipped(progress: &Option<Progress>, unchanged: usize, ignored: usize) {
     if unchanged + ignored > 0 {
         progress.emit(UploadEvent::FilesSkipped { unchanged, ignored });
+    }
+}
+
+fn commit_retry_config(client_config: &RetryConfig) -> RetryConfig {
+    RetryConfig {
+        max_attempts: client_config.max_attempts,
+        base_delay: client_config.base_delay.max(COMMIT_RETRY_BASE_DELAY),
+        max_delay: Some(COMMIT_RETRY_MAX_DELAY),
     }
 }
 
@@ -1254,6 +1269,19 @@ mod tests {
         ] {
             assert!(matches!(normalize(invalid), Err(HFError::InvalidParameter(_))), "{invalid:?}");
         }
+    }
+
+    #[test]
+    fn commit_retries_wait_like_huggingface_hub() {
+        let client_config = RetryConfig {
+            max_attempts: 3,
+            base_delay: Duration::from_millis(100),
+            max_delay: None,
+        };
+        let config = commit_retry_config(&client_config);
+        assert_eq!(config.max_attempts, 3);
+        assert_eq!(config.base_delay, Duration::from_millis(500));
+        assert_eq!(config.max_delay, Some(Duration::from_secs(8)));
     }
 
     #[test]

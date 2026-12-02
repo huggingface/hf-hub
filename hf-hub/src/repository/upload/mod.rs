@@ -41,6 +41,7 @@ use super::{AddSource, CommitInfo, CommitOperation, HFRepository, RepoTreeEntry,
 use crate::client::encode_ref;
 use crate::error::{HFError, HFResult};
 use crate::progress::{EmitEvent, Progress, UploadEvent};
+use crate::retry::RetryConfig;
 use crate::{constants, retry};
 
 /// Internal options struct for [`HFRepository::create_commit`]. Built by the bon-generated
@@ -56,6 +57,8 @@ struct CreateCommitParams<'a> {
     /// `path_in_repo` -> `(sha256_oid, size)` of adds already uploaded via xet. When set, the preupload
     /// step is skipped and every other add is inlined.
     pre_uploaded_lfs: Option<&'a HashMap<String, (String, u64)>>,
+    /// Retry policy for the commit request; the client's when `None`.
+    retry_config: Option<RetryConfig>,
 }
 
 /// Internal options struct for [`HFRepository::upload_file`].
@@ -200,7 +203,8 @@ impl<T: RepoType> HFRepository<T> {
         headers.insert(reqwest::header::CONTENT_TYPE, "application/x-ndjson".parse().unwrap());
 
         let create_pr = params.create_pr;
-        let response = retry::retry(self.hf_client.retry_config(), || {
+        let retry_config = params.retry_config.as_ref().unwrap_or(self.hf_client.retry_config());
+        let response = retry::retry(retry_config, || {
             let mut req = self
                 .hf_client
                 .http_client()
@@ -242,6 +246,7 @@ impl<T: RepoType> HFRepository<T> {
             parent_commit: params.parent_commit.clone(),
             progress: params.progress.clone(),
             pre_uploaded_lfs: None,
+            retry_config: None,
         })
         .await
     }
@@ -261,6 +266,7 @@ impl<T: RepoType> HFRepository<T> {
             parent_commit: None,
             progress: None,
             pre_uploaded_lfs: None,
+            retry_config: None,
         })
         .await
     }
@@ -301,6 +307,7 @@ impl<T: RepoType> HFRepository<T> {
             parent_commit: None,
             progress: None,
             pre_uploaded_lfs: None,
+            retry_config: None,
         })
         .await
     }
@@ -876,6 +883,7 @@ impl<T: RepoType> HFRepository<T> {
             parent_commit,
             progress,
             pre_uploaded_lfs: None,
+            retry_config: None,
         }))
         .await
     }
