@@ -30,9 +30,11 @@
 //!   Complete
 //! ```
 //!
-//! `upload_folder` may split the upload into several commits. It reports
-//! `PullRequestOpened` once when `create_pr` opens a pull request (before its first commit), and
-//! `CommitCompleted` after every commit, including the final one. `Committing` is emitted once:
+//! `upload_folder` may split the upload into several commits, and upload the next batches while one
+//! is committed, so `Progress` aggregates every batch in flight. It reports `PullRequestOpened` once
+//! when `create_pr` opens a pull request (before its first commit), `FilesSkipped` whenever unchanged
+//! or ignored files are left out, and `CommitCompleted` after every commit, including the final one.
+//! `Committing` is emitted once:
 //! before the final batch's commit(s) when the end of the input is already known, otherwise right
 //! after the last `CommitCompleted`:
 //!
@@ -294,6 +296,16 @@ pub enum UploadEvent {
         commit_index: usize,
         /// SHA of the landed commit, when the API returned one.
         commit_oid: Option<String>,
+    },
+
+    /// Emitted by `upload_folder` when files are left out of the upload: `unchanged` files
+    /// already match the remote content, `ignored` files are excluded by the repository's `.gitignore` rules.
+    /// Counts are per event; sum them for the upload's totals.
+    FilesSkipped {
+        /// Files whose content matches the remote one.
+        unchanged: usize,
+        /// Files the Hub ignores.
+        ignored: usize,
     },
 
     /// Terminal event on success. Not emitted on failure — check the returned `Result`.
