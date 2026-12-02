@@ -1106,6 +1106,7 @@ impl<T: RepoType> HFRepository<T> {
 #[cfg(test)]
 mod tests {
     use xet::error::XetError;
+    use xet::xet_session::XetTaskState;
 
     use super::*;
 
@@ -1205,5 +1206,37 @@ mod tests {
     #[tokio::test]
     async fn test_abort_on_drop_without_task_is_inert() {
         AbortOnDrop(None).abort();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    async fn offline_upload_commit() -> xet::xet_session::XetUploadCommit {
+        let client = crate::HFClient::builder().endpoint("http://127.0.0.1:9").build().unwrap();
+        client
+            .xet_session()
+            .unwrap()
+            .0
+            .new_upload_commit()
+            .unwrap()
+            .with_endpoint("http://127.0.0.1:9".to_string())
+            .with_token_info("token".to_string(), u64::MAX)
+            .build()
+            .await
+            .unwrap()
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_abort_commit_on_drop_cancels_the_commit() {
+        let commit = offline_upload_commit().await;
+        drop(AbortCommitOnDrop(Some(commit.clone())));
+        assert!(matches!(commit.status(), Ok(XetTaskState::UserCancelled)), "{:?}", commit.status());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_disarmed_abort_commit_on_drop_leaves_the_commit_running() {
+        let commit = offline_upload_commit().await;
+        AbortCommitOnDrop(Some(commit.clone())).disarm();
+        assert!(matches!(commit.status(), Ok(XetTaskState::Running)), "{:?}", commit.status());
     }
 }
