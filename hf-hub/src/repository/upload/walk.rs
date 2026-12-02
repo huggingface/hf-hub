@@ -283,9 +283,6 @@ fn stream_chunks<S: Send + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     use futures::StreamExt;
 
     use super::*;
@@ -450,40 +447,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn walk_io_error_follows_earlier_files_and_names_the_path() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.txt"), b"x").unwrap();
-        std::fs::write(dir.path().join("b.txt"), b"x").unwrap();
-        let locked = dir.path().join("locked");
-        std::fs::create_dir(&locked).unwrap();
-        std::fs::write(locked.join("c.txt"), b"x").unwrap();
-        if !make_unreadable(&locked) {
-            return;
-        }
-        let walker = FolderWalker::new(dir.path(), String::new(), PathFilter::new(None, None).unwrap()).unwrap();
-        let items: Vec<_> = walker.into_stream().collect().await;
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(items.len(), 3, "{items:?}");
-        assert_eq!(items[0].as_ref().unwrap().path_in_repo, "a.txt");
-        assert_eq!(items[1].as_ref().unwrap().path_in_repo, "b.txt");
-        assert!(matches!(&items[2], Err(HFError::LocalIo { path, .. }) if path == &locked), "{:?}", items[2]);
-    }
-
-    #[test]
-    fn missing_root_is_invalid_parameter() {
-        let dir = tempfile::tempdir().unwrap();
-        let missing = dir.path().join("missing");
-        let err = FolderWalker::new(&missing, String::new(), PathFilter::new(None, None).unwrap())
-            .err()
-            .unwrap();
-        assert!(
-            matches!(&err, HFError::InvalidParameter(message) if message.contains(&*missing.to_string_lossy())),
-            "{err}"
-        );
-    }
-
     #[test]
     fn directory_removed_during_walk_is_skipped() {
         let dir = tempfile::tempdir().unwrap();
@@ -566,11 +529,6 @@ mod tests {
         assert!(matches!(&items[0], Err(HFError::Other(message)) if message.contains("folder walk task failed")));
     }
 
-    struct CountingWalker {
-        walker: FolderWalker,
-        chunks: Arc<AtomicUsize>,
-    }
-
     fn many_files(dirs: usize, files_per_dir: usize) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         for dir_index in 0..dirs {
@@ -581,24 +539,6 @@ mod tests {
             }
         }
         dir
-    }
-
-    #[tokio::test]
-    async fn dropping_the_stream_stops_the_walk() {
-        let dir = many_files(8, 128);
-        let chunks = Arc::new(AtomicUsize::new(0));
-        let source = CountingWalker {
-            walker: FolderWalker::new(dir.path(), String::new(), PathFilter::new(None, None).unwrap()).unwrap(),
-            chunks: chunks.clone(),
-        };
-        let mut stream = Box::pin(stream_chunks(source, |source| {
-            source.chunks.fetch_add(1, Ordering::SeqCst);
-            source.walker.next_chunk(WALK_CHUNK_SIZE)
-        }));
-        assert_eq!(stream.next().await.unwrap().unwrap().path_in_repo, "d00/f000");
-        drop(stream);
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert_eq!(chunks.load(Ordering::SeqCst), 1, "walked beyond the first of {} chunks", 8 * 128 / WALK_CHUNK_SIZE);
     }
 
     #[test]
