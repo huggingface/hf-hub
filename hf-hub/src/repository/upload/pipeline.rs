@@ -286,6 +286,12 @@ impl AggregatingProgress {
         let Some(slot) = batches.active.get_mut(&id) else {
             return;
         };
+        // xet's counters only grow, so a smaller one comes from a poll that raced the final report.
+        if snapshot.bytes_completed < slot.bytes_completed
+            || snapshot.transfer_bytes_completed < slot.transfer_bytes_completed
+        {
+            return;
+        }
         *slot = snapshot;
         self.emit_totals(&batches, files.to_vec());
     }
@@ -1718,6 +1724,19 @@ mod tests {
         first.on_progress(&progress_event(15, 6));
         let seen = capture.0.lock().unwrap().clone();
         assert_eq!(seen, vec![(10, 100, 5, 30), (30, 100, 15, 60), (35, 100, 16, 60)]);
+    }
+
+    #[test]
+    fn late_stale_batch_progress_is_ignored() {
+        let capture = Arc::new(CaptureProgress::default());
+        let aggregator = Arc::new(AggregatingProgress::new(Progress::from(capture.clone())));
+        aggregator.add_discovered_bytes(50);
+        let (id, batch) = aggregator.start_batch();
+        batch.on_progress(&progress_event(50, 30));
+        batch.on_progress(&progress_event(40, 20));
+        aggregator.finish_batch(Some(id), 50);
+        let seen = capture.0.lock().unwrap().clone();
+        assert_eq!(seen, vec![(50, 50, 30, 30), (50, 50, 30, 30)]);
     }
 
     #[test]
