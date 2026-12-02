@@ -301,9 +301,12 @@ pub enum DownloadEvent {
         total_bytes: u64,
         /// Reconstruction rate in bytes/sec. `None` until enough samples accumulate.
         bytes_per_sec: Option<f64>,
-        /// Network bytes received so far across the in-flight xet batch.
+        /// Bytes fetched so far for the in-flight xet batch, from the network or xet's
+        /// chunk cache. Covers xet files only; plain HTTP downloads report per-file `Progress`.
         transfer_bytes_completed: u64,
-        /// Currently known network bytes to receive. Can grow as more ranges are discovered.
+        /// Fetch bytes discovered so far. Grows as reconstruction proceeds, so it is not a
+        /// stable total: for display, prefer `transfer_bytes_completed` and the rate without
+        /// a denominator.
         transfer_bytes: u64,
         /// Network transfer rate in bytes/sec. `None` until enough samples accumulate.
         transfer_bytes_per_sec: Option<f64>,

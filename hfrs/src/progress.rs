@@ -24,6 +24,9 @@ struct ProgressState {
     /// Aggregate byte bar driven exclusively by `AggregateProgress` events
     /// (xet). Never touched by per-file events.
     aggregate_bar: Option<ProgressBar>,
+    /// Xet fetched-bytes bar, created alongside `aggregate_bar`. Shows bytes and rate only:
+    /// xet discovers transfer totals incrementally, so there is no stable denominator.
+    /// Plain HTTP files in a mixed batch are not counted here.
     download_transfer_bar: Option<ProgressBar>,
     file_bars: HashMap<String, ProgressBar>,
     download_queue: VecDeque<(String, u64)>,
@@ -51,6 +54,10 @@ fn aggregate_bytes_style() -> ProgressStyle {
     ProgressStyle::with_template("{msg}: {percent}%|{wide_bar:.cyan/blue}| {bytes}/{total_bytes} [{elapsed}]")
         .expect("hardcoded template")
         .progress_chars("##-")
+}
+
+fn transfer_bytes_style() -> ProgressStyle {
+    ProgressStyle::with_template("{msg}: {bytes} [{elapsed}]").expect("hardcoded template")
 }
 
 fn files_style() -> ProgressStyle {
@@ -207,8 +214,8 @@ impl CliProgressHandler {
             DownloadEvent::AggregateProgress {
                 bytes_completed,
                 total_bytes,
+                bytes_per_sec,
                 transfer_bytes_completed,
-                transfer_bytes,
                 transfer_bytes_per_sec,
                 ..
             } => {
@@ -224,25 +231,27 @@ impl CliProgressHandler {
                         }
                         state.download_queue.clear();
                     }
-                    let bar = self.multi.add(ProgressBar::new(*total_bytes));
-                    bar.set_style(bytes_style());
-                    bar.set_message("Reconstructing");
-                    state.aggregate_bar = Some(bar);
-                }
-                if let Some(ref bar) = state.aggregate_bar {
-                    bar.set_length(*total_bytes);
-                    bar.set_position(*bytes_completed);
-                }
-                if state.download_transfer_bar.is_none() {
-                    let bar = self.multi.add(ProgressBar::new(*transfer_bytes));
-                    // Xet discovers transfer totals incrementally; do not derive a file ETA from them.
-                    bar.set_style(aggregate_bytes_style());
-                    state.download_transfer_bar = Some(bar);
+                    let transfer = self.multi.add(ProgressBar::no_length());
+                    transfer.set_style(transfer_bytes_style());
+                    state.download_transfer_bar = Some(transfer);
+
+                    let reconstruction = self.multi.add(ProgressBar::new(*total_bytes));
+                    reconstruction.set_style(aggregate_bytes_style());
+                    state.aggregate_bar = Some(reconstruction);
                 }
                 if let Some(ref bar) = state.download_transfer_bar {
-                    bar.set_length(*transfer_bytes);
                     bar.set_position(*transfer_bytes_completed);
-                    bar.set_message(format!("Downloading ({})", format_rate(*transfer_bytes_per_sec)));
+                    bar.set_message(format!("Downloading bytes • {}", format_rate(*transfer_bytes_per_sec)));
+                }
+                if let Some(ref bar) = state.aggregate_bar {
+                    bar.set_length(bar.length().unwrap_or(0).max(*total_bytes));
+                    bar.set_position(*bytes_completed);
+                    let remaining = total_bytes.saturating_sub(*bytes_completed);
+                    bar.set_message(format!(
+                        "Reconstructing • {} • ETA {}",
+                        format_rate(*bytes_per_sec),
+                        format_eta(remaining, *bytes_per_sec),
+                    ));
                 }
             },
             DownloadEvent::Complete => {
@@ -480,6 +489,8 @@ mod tests {
             assert_eq!(reconstruction.position(), 0);
             assert_eq!(transfer.position(), 500);
             assert!(state.single_file_bar.is_none());
+            assert_eq!(transfer.length(), None);
+            assert!(transfer.message().starts_with("Downloading bytes"));
             assert!(transfer.message().contains(&format_rate(Some(250.0))));
             assert!(!reconstruction.is_finished());
             assert!(!transfer.is_finished());
@@ -488,6 +499,27 @@ mod tests {
         let state = handler.state.lock().unwrap();
         assert!(state.aggregate_bar.as_ref().unwrap().is_finished());
         assert!(state.download_transfer_bar.as_ref().unwrap().is_finished());
+    }
+
+    #[test]
+    fn transfer_bar_has_no_total_before_any_bytes_arrive() {
+        let handler = CliProgressHandler::new(MultiProgress::with_draw_target(ProgressDrawTarget::hidden()));
+        handler.handle_download(&DownloadEvent::Start {
+            total_files: 1,
+            total_bytes: 1_000,
+        });
+        handler.handle_download(&DownloadEvent::AggregateProgress {
+            bytes_completed: 0,
+            total_bytes: 1_000,
+            bytes_per_sec: None,
+            transfer_bytes_completed: 0,
+            transfer_bytes: 0,
+            transfer_bytes_per_sec: None,
+        });
+        let state = handler.state.lock().unwrap();
+        let transfer = state.download_transfer_bar.as_ref().unwrap();
+        assert_eq!(transfer.length(), None);
+        assert_eq!(transfer.position(), 0);
     }
 
     #[test]
