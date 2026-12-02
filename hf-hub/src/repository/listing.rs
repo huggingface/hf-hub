@@ -13,7 +13,7 @@ use futures::stream::Stream;
 use reqwest::Url;
 
 #[cfg(not(target_family = "wasm"))]
-use super::files::{extract_commit_hash, extract_etag, extract_file_size, extract_xet_hash};
+use super::files::{extract_commit_hash, extract_etag, extract_file_size, extract_xet_file_size, extract_xet_hash};
 use super::{FileMetadataInfo, HFRepository, RepoTreeEntry, RepoType};
 use crate::client::encode_ref;
 use crate::error::{HFError, HFResult};
@@ -193,13 +193,17 @@ impl<T: RepoType> HFRepository<T> {
             HFError::malformed_response_at(format!("missing X-Repo-Commit header for {filename}"), url.to_string())
         })?;
         let xet_hash = extract_xet_hash(&response);
-        let file_size = extract_file_size(&response).unwrap_or_else(|| {
-            tracing::warn!(
-                file = %filename,
-                "missing or invalid Content-Length/X-Linked-Size header, defaulting file size to 0"
-            );
-            0
-        });
+        let file_size = if xet_hash.is_some() {
+            extract_xet_file_size(&response, &filename)?
+        } else {
+            extract_file_size(&response).unwrap_or_else(|| {
+                tracing::warn!(
+                    file = %filename,
+                    "missing or invalid Content-Length/X-Linked-Size header, defaulting file size to 0"
+                );
+                0
+            })
+        };
         let location = response
             .headers()
             .get(reqwest::header::LOCATION)
@@ -394,6 +398,26 @@ mod tests {
         assert_eq!(metadata.etag, "abc");
         assert_eq!(metadata.file_size, 570);
         assert!(metadata.location.unwrap().ends_with("/owner/repo/resolve/main/config.json"));
+    }
+
+    #[tokio::test]
+    async fn file_metadata_rejects_xet_file_without_linked_size() {
+        let (client, server) = mock_hub(&[(
+            "HEAD /owner/repo/resolve/main/model.bin HTTP/1.1",
+            "HTTP/1.1 302 Found\r\nLocation: {endpoint}/cdn\r\nX-Repo-Commit: deadbeef\r\nX-Linked-Etag: \"realsha\"\r\nX-Xet-Hash: abc123\r\nContent-Length: 1102\r\nConnection: close\r\n\r\n",
+        )])
+        .await;
+        let result = client
+            .model("owner", "repo")
+            .get_file_metadata()
+            .filepath("model.bin")
+            .send()
+            .await;
+        server.abort();
+        assert!(
+            matches!(&result, Err(crate::HFError::MalformedResponse { what, .. }) if what.contains("X-Linked-Size") && what.contains("model.bin")),
+            "unexpected result: {result:?}"
+        );
     }
 
     #[tokio::test]
