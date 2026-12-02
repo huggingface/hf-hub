@@ -56,6 +56,10 @@ struct CreateCommitParams<'a> {
     /// `path_in_repo` -> `(sha256_oid, size)` of adds already uploaded via xet. When set, the preupload
     /// step is skipped and every other add is inlined.
     pre_uploaded_lfs: Option<&'a HashMap<String, (String, u64)>>,
+    /// Retry the commit request after failures where it may have landed (server errors, timeouts).
+    /// When `false`, only failures the Hub cannot have acted on are retried, and the caller
+    /// reconciles the others.
+    retry_ambiguous_failures: bool,
 }
 
 /// Internal options struct for [`HFRepository::upload_file`].
@@ -200,7 +204,7 @@ impl<T: RepoType> HFRepository<T> {
         headers.insert(reqwest::header::CONTENT_TYPE, "application/x-ndjson".parse().unwrap());
 
         let create_pr = params.create_pr;
-        let response = retry::retry(self.hf_client.retry_config(), || {
+        let send = || {
             let mut req = self
                 .hf_client
                 .http_client()
@@ -211,8 +215,12 @@ impl<T: RepoType> HFRepository<T> {
                 req = req.query(&[("create_pr", "1")]);
             }
             req.send()
-        })
-        .await?;
+        };
+        let response = if params.retry_ambiguous_failures {
+            retry::retry(self.hf_client.retry_config(), send).await?
+        } else {
+            retry::retry_unsent(self.hf_client.retry_config(), send).await?
+        };
         let repo_path = self.repo_path();
         let response = self
             .hf_client
@@ -242,6 +250,7 @@ impl<T: RepoType> HFRepository<T> {
             parent_commit: params.parent_commit.clone(),
             progress: params.progress.clone(),
             pre_uploaded_lfs: None,
+            retry_ambiguous_failures: true,
         })
         .await
     }
@@ -261,6 +270,7 @@ impl<T: RepoType> HFRepository<T> {
             parent_commit: None,
             progress: None,
             pre_uploaded_lfs: None,
+            retry_ambiguous_failures: true,
         })
         .await
     }
@@ -301,6 +311,7 @@ impl<T: RepoType> HFRepository<T> {
             parent_commit: None,
             progress: None,
             pre_uploaded_lfs: None,
+            retry_ambiguous_failures: true,
         })
         .await
     }
@@ -876,6 +887,7 @@ impl<T: RepoType> HFRepository<T> {
             parent_commit,
             progress,
             pre_uploaded_lfs: None,
+            retry_ambiguous_failures: true,
         }))
         .await
     }

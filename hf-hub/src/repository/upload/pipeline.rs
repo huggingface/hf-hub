@@ -10,7 +10,9 @@
 //! folder lands as a single commit; a large one as several commits. Remote deletes ride the final commit, so
 //! an upload that fails midway never deletes anything (`huggingface_hub` instead sends them with the first
 //! commit). With `create_pr`, the pull request is opened right
-//! before the first commit and every commit targets its `refs/pr/N` ref.
+//! before the first commit and every commit targets its `refs/pr/N` ref. A commit that fails in a way
+//! that may hide a landed commit (a server error or timeout) is checked against the revision's head
+//! before it is retried, so it never lands twice.
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -29,12 +31,12 @@ use super::walk::compile_patterns;
 use super::{
     CreateCommitParams, PreuploadFileInfo, UploadOperationsParams, git_blob_sha1, prepare_sample, uploaded_gitignore,
 };
-use crate::constants;
 use crate::error::{HFError, HFResult, NotFoundContext};
 use crate::progress::{EmitEvent, Progress, ProgressEvent, ProgressHandler, UploadEvent};
 use crate::repository::{
-    AddSource, CommitInfo, CommitOperation, HFRepository, RepoTreeEntry, RepoType, UploadOperation,
+    AddSource, CommitInfo, CommitOperation, GitCommitInfo, HFRepository, RepoTreeEntry, RepoType, UploadOperation,
 };
+use crate::{constants, retry};
 
 pub(super) type UploadOperationStream = Pin<Box<dyn Stream<Item = HFResult<UploadOperation>> + Send>>;
 
@@ -169,6 +171,8 @@ fn duplicate_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<&'a str>
 struct CommitState {
     revision: String,
     parent_commit: Option<String>,
+    /// Last known head of `revision`: the expected parent of the next commit.
+    head: Option<String>,
     pr_num: Option<u64>,
     committed: usize,
 }
@@ -177,6 +181,7 @@ impl CommitState {
     fn new(revision: String, parent_commit: Option<String>) -> Self {
         Self {
             revision,
+            head: parent_commit.clone(),
             parent_commit,
             pr_num: None,
             committed: 0,
@@ -862,18 +867,12 @@ impl<T: RepoType> HFRepository<T> {
                     });
                 }
 
+                if state.head.is_none() {
+                    state.head = self.head_commit(&state.revision).await?.map(|commit| commit.id);
+                }
                 let started_at = Instant::now();
                 let result = self
-                    .create_commit_impl(CreateCommitParams {
-                        operations: Cow::Borrowed(&operations),
-                        commit_message: state.message_for_next_commit(commit_message).into_owned(),
-                        commit_description: commit_description.map(str::to_owned),
-                        revision: Some(state.revision.clone()),
-                        create_pr: false,
-                        parent_commit: state.parent_for_next_commit().map(str::to_owned),
-                        progress: None,
-                        pre_uploaded_lfs: Some(&lfs_uploaded),
-                    })
+                    .commit_reconciled(&state, &operations, commit_message, commit_description, &lfs_uploaded)
                     .await;
                 let info = match result {
                     Ok(info) => info,
@@ -897,6 +896,7 @@ impl<T: RepoType> HFRepository<T> {
                 };
                 context.commit_size.record_success(started_at.elapsed(), add_count);
                 state.committed += 1;
+                state.head.clone_from(&info.commit_oid);
                 tracing::info!(
                     commit_index = state.committed - 1,
                     commit_oid = info.commit_oid.as_deref(),
@@ -921,21 +921,94 @@ impl<T: RepoType> HFRepository<T> {
         Ok(info)
     }
 
+    /// Commits `operations` as the next commit of `state` without ever landing it twice.
+    ///
+    /// The commit request is not idempotent and can fail after the commit landed (a server error
+    /// or timeout once the Hub has written it), so it is only replayed blindly when it was never
+    /// sent. After any other failure that may hide a landed commit, the revision's head is checked:
+    /// a new head with this commit's title is this commit; the expected head means it did not land,
+    /// and it is retried with `parentCommit` pinned to that head so a late landing of the earlier
+    /// attempt can't be duplicated; any other head means another writer moved the revision, and
+    /// the error is returned.
+    async fn commit_reconciled(
+        &self,
+        state: &CommitState,
+        operations: &[CommitOperation],
+        commit_message: &str,
+        commit_description: Option<&str>,
+        lfs_uploaded: &HashMap<String, (String, u64)>,
+    ) -> HFResult<CommitInfo> {
+        let title = state.message_for_next_commit(commit_message);
+        let mut parent_commit = state.parent_for_next_commit().map(str::to_owned);
+        let mut delays = retry::delay_strategy(self.hf_client.retry_config());
+        loop {
+            let err = match self
+                .create_commit_impl(CreateCommitParams {
+                    operations: Cow::Borrowed(operations),
+                    commit_message: title.clone().into_owned(),
+                    commit_description: commit_description.map(str::to_owned),
+                    revision: Some(state.revision.clone()),
+                    create_pr: false,
+                    parent_commit: parent_commit.clone(),
+                    progress: None,
+                    pre_uploaded_lfs: Some(lfs_uploaded),
+                    retry_ambiguous_failures: false,
+                })
+                .await
+            {
+                Ok(info) => return Ok(info),
+                Err(err) => err,
+            };
+            let Some(expected_head) = state.head.as_deref().filter(|_| commit_may_have_landed(&err)) else {
+                return Err(err);
+            };
+            let head = match self.head_commit(&state.revision).await {
+                Ok(Some(head)) => head,
+                Ok(None) => return Err(err),
+                Err(head_err) => {
+                    tracing::warn!(error = %head_err, "could not check whether the failed commit landed");
+                    return Err(err);
+                },
+            };
+            if head.id != expected_head {
+                if head.title == title {
+                    tracing::warn!(commit_oid = head.id.as_str(), error = %err, "commit landed despite failing");
+                    return Ok(CommitInfo {
+                        commit_url: Some(self.commit_url(&head.id)),
+                        commit_message: Some(title.into_owned()),
+                        commit_description: commit_description.map(str::to_owned),
+                        commit_oid: Some(head.id),
+                        pr_url: None,
+                        pr_num: None,
+                    });
+                }
+                return Err(err);
+            }
+            let Some(delay) = delays.next() else {
+                return Err(err);
+            };
+            tracing::warn!(parent_commit = expected_head, error = %err, "commit did not land; retrying");
+            tokio::time::sleep(delay).await;
+            parent_commit = Some(expected_head.to_owned());
+        }
+    }
+
+    async fn head_commit(&self, revision: &str) -> HFResult<Option<GitCommitInfo>> {
+        let stream = self.list_commits().revision(revision.to_string()).limit(1).send()?;
+        futures::pin_mut!(stream);
+        stream.next().await.transpose()
+    }
+
+    fn commit_url(&self, sha: &str) -> String {
+        format!("{}/{}{}/commit/{sha}", self.hf_client.endpoint(), self.repo_type.url_prefix(), self.repo_path())
+    }
+
     /// Nothing was committed: mirror `create_commit` and describe the revision's current head.
     async fn head_commit_info(&self, revision: &str, commit_message: &str) -> HFResult<CommitInfo> {
         tracing::warn!("no files changed; skipping to prevent an empty commit");
-        let stream = self.list_commits().revision(revision.to_string()).limit(1).send()?;
-        futures::pin_mut!(stream);
-        let head = stream.next().await.transpose()?.map(|commit| commit.id);
+        let head = self.head_commit(revision).await?.map(|commit| commit.id);
         Ok(CommitInfo {
-            commit_url: head.as_ref().map(|sha| {
-                format!(
-                    "{}/{}{}/commit/{sha}",
-                    self.hf_client.endpoint(),
-                    self.repo_type.url_prefix(),
-                    self.repo_path()
-                )
-            }),
+            commit_url: head.as_deref().map(|sha| self.commit_url(sha)),
             commit_message: Some(commit_message.to_string()),
             commit_description: None,
             commit_oid: head,
@@ -1002,6 +1075,16 @@ fn split_into_pieces(mut operations: Vec<CommitOperation>, piece_size: usize) ->
         pieces.push(std::mem::replace(&mut operations, rest));
     }
     pieces
+}
+
+/// Commit failures that may hide a commit that landed: server errors, timeouts, broken connections,
+/// and the conflicts a replayed or concurrent commit gets (including the Hub's commit lock).
+fn commit_may_have_landed(err: &HFError) -> bool {
+    match err {
+        HFError::Request { .. } | HFError::Conflict { .. } => true,
+        HFError::Http { context } => matches!(context.status.as_u16(), 408 | 409 | 412 | 500 | 502 | 503 | 504),
+        _ => false,
+    }
 }
 
 /// Commit failures that a smaller commit cannot fix: malformed or unprocessable commits, rejected
@@ -1319,6 +1402,10 @@ mod tests {
         preupload_bodies: Arc<Mutex<Vec<serde_json::Value>>>,
         /// How long the commit endpoint waits before answering.
         commit_delay: Duration,
+        /// What lands on the revision when a commit is rejected.
+        on_reject: OnReject,
+        /// `(id, title)` of the revision's head, reported by the commits endpoint.
+        head: Arc<Mutex<(String, String)>>,
     }
 
     impl Default for HubConfig {
@@ -1337,11 +1424,34 @@ mod tests {
                 xet_token_peak: Arc::default(),
                 drop_from_preupload: Vec::new(),
                 commit_delay: Duration::ZERO,
+                on_reject: OnReject::Nothing,
+                head: Arc::new(Mutex::new(("head0".to_string(), "t".to_string()))),
             }
         }
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum OnReject {
+        Nothing,
+        /// The rejected commit landed anyway.
+        Land,
+        /// Another writer's commit landed.
+        LandForeign,
+    }
+
     impl HubConfig {
+        /// Lands a commit: the head becomes a new commit titled `title`.
+        fn land_commit(&self, title: String) -> String {
+            let mut head = self.head.lock().unwrap();
+            let id = if head.0 == "head0" {
+                "abc".to_string()
+            } else {
+                format!("{}+", head.0)
+            };
+            *head = (id.clone(), title);
+            id
+        }
+
         fn preupload_response(&self, request_body: &[u8]) -> String {
             let request: serde_json::Value = serde_json::from_slice(request_body).unwrap();
             self.preupload_bodies.lock().unwrap().push(request.clone());
@@ -1455,17 +1565,29 @@ mod tests {
                 .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| remaining.checked_sub(1))
                 .is_ok();
         let (status, body) = if rejected {
+            match config.on_reject {
+                OnReject::Nothing => {},
+                OnReject::Land => {
+                    config.land_commit(commit_summary(request_body));
+                },
+                OnReject::LandForeign => {
+                    config.land_commit("someone else".to_string());
+                },
+            }
             (config.reject_status, r#"{"error":"no"}"#.to_string())
         } else if is_commit {
             let commit_body = String::from_utf8_lossy(request_body);
             let files = commit_body.matches(r#""key":"file""#).count();
             let deletes = commit_body.matches(r#""key":"deletedFile""#).count();
             request_line.push_str(&format!(" deletes={deletes} files={files}"));
-            ("200 OK", r#"{"commitOid":"abc"}"#.to_string())
+            let commit_oid = config.land_commit(commit_summary(request_body));
+            ("200 OK", serde_json::json!({ "commitOid": commit_oid }).to_string())
         } else if request_line.contains("/tree/") {
             ("200 OK", config.tree_response())
         } else if request_line.contains("/commits/") {
-            ("200 OK", r#"[{"id":"head0","authors":[],"title":"t","message":"m"}]"#.to_string())
+            let (id, title) = config.head.lock().unwrap().clone();
+            let commits = serde_json::json!([{ "id": id, "authors": [], "title": title, "message": "m" }]);
+            ("200 OK", commits.to_string())
         } else if request_line.contains("/discussions") {
             if let Ok(body) = serde_json::from_slice(request_body) {
                 config.discussion_bodies.lock().unwrap().push(body);
@@ -1494,6 +1616,11 @@ mod tests {
             body.len()
         );
         let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, response.as_bytes()).await;
+    }
+
+    fn commit_summary(commit_body: &[u8]) -> String {
+        let header = commit_header(&String::from_utf8_lossy(commit_body));
+        header["summary"].as_str().unwrap_or_default().to_string()
     }
 
     fn test_client(endpoint: String) -> crate::HFClient {
@@ -1846,7 +1973,6 @@ mod tests {
         let info = upload.await.unwrap().unwrap();
         assert_eq!(info.commit_oid.as_deref(), Some("abc"));
         assert_eq!(commit_files(&requests), vec![1]);
-        assert!(!sent_any(&requests, "/commits/"), "{requests:?}");
     }
 
     fn commit_header(body: &str) -> serde_json::Value {
@@ -1875,6 +2001,83 @@ mod tests {
             .unwrap();
         assert!(matches!(&result, Err(HFError::Other(message)) if message == "stream broke"), "got {result:?}");
         assert_eq!(commit_count(&requests), 0);
+    }
+
+    async fn upload_two_files_with_retries(hub: HubConfig) -> (HFResult<CommitInfo>, Recorded, Recorded) {
+        let (endpoint, requests, commit_bodies) = spawn_hub(hub).await;
+        let client = crate::HFClient::builder()
+            .endpoint(endpoint)
+            .token("hf_test")
+            .retry_max_attempts(2)
+            .retry_base_delay(Duration::from_millis(1))
+            .build()
+            .unwrap();
+        let result = client
+            .model("owner", "repo")
+            .upload_operations_pipeline_tuned(
+                two_file_stream(),
+                upload_params(),
+                Duration::from_secs(3600),
+                INITIAL_COMMIT_SIZE_INDEX,
+            )
+            .await;
+        (result, requests, commit_bodies)
+    }
+
+    #[tokio::test]
+    async fn commit_that_landed_before_a_server_error_is_not_replayed() {
+        let hub = HubConfig {
+            rejected_commits: 1,
+            reject_status: "500 Internal Server Error",
+            on_reject: OnReject::Land,
+            ..HubConfig::default()
+        };
+        let (result, requests, _) = upload_two_files_with_retries(hub).await;
+        let info = result.unwrap();
+        assert_eq!(info.commit_oid.as_deref(), Some("abc"));
+        assert_eq!(commit_count(&requests), 1, "{requests:?}");
+    }
+
+    #[tokio::test]
+    async fn commit_lost_to_a_server_error_is_retried_pinned_to_the_known_head() {
+        let hub = HubConfig {
+            rejected_commits: 1,
+            reject_status: "500 Internal Server Error",
+            ..HubConfig::default()
+        };
+        let (result, requests, commit_bodies) = upload_two_files_with_retries(hub).await;
+        result.unwrap();
+        assert_eq!(commit_count(&requests), 2, "{requests:?}");
+        let bodies = commit_bodies.lock().unwrap().clone();
+        assert_eq!(commit_header(&bodies[0])["parentCommit"], serde_json::Value::Null);
+        assert_eq!(commit_header(&bodies[1])["parentCommit"], "head0");
+    }
+
+    #[tokio::test]
+    async fn commit_rejected_by_the_commit_lock_is_retried() {
+        let hub = HubConfig {
+            rejected_commits: 1,
+            reject_status: "409 Conflict",
+            ..HubConfig::default()
+        };
+        let (result, requests, commit_bodies) = upload_two_files_with_retries(hub).await;
+        result.unwrap();
+        assert_eq!(commit_count(&requests), 2, "{requests:?}");
+        let bodies = commit_bodies.lock().unwrap().clone();
+        assert_eq!(commit_header(&bodies[1])["parentCommit"], "head0");
+    }
+
+    #[tokio::test]
+    async fn commit_failure_after_another_writer_moved_the_branch_is_returned() {
+        let hub = HubConfig {
+            rejected_commits: 1,
+            reject_status: "500 Internal Server Error",
+            on_reject: OnReject::LandForeign,
+            ..HubConfig::default()
+        };
+        let (result, requests, _) = upload_two_files_with_retries(hub).await;
+        assert!(matches!(&result, Err(HFError::Http { context }) if context.status.as_u16() == 500), "{result:?}");
+        assert_eq!(commit_count(&requests), 1, "{requests:?}");
     }
 
     #[tokio::test]

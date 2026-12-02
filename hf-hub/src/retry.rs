@@ -95,6 +95,18 @@ fn is_transient(result: &Result<Response, ReqwestError>) -> bool {
     }
 }
 
+/// Failures where the server cannot have acted on the request: it was never sent (connection
+/// failed), or it was rate limited.
+fn is_unsent(result: &Result<Response, ReqwestError>) -> bool {
+    match result {
+        Ok(resp) => resp.status() == StatusCode::TOO_MANY_REQUESTS,
+        #[cfg(not(target_family = "wasm"))]
+        Err(e) => e.is_connect(),
+        #[cfg(target_family = "wasm")]
+        Err(_) => false,
+    }
+}
+
 /// The uncapped wait a 429/503 response asks for. On a 429 an exhausted Hub `RateLimit` quota
 /// takes precedence over `Retry-After`.
 fn requested_wait(resp: &Response) -> Option<Duration> {
@@ -157,7 +169,7 @@ fn log_exhausted(max_attempts: usize, result: &Result<Response, ReqwestError>) {
 /// Yields at most `config.max_attempts` durations. With `base_delay = B` and `max_attempts = N`
 /// the pre-jitter schedule is `2B, 4B, 8B, ..., 2^N * B`; `jitter` multiplies each by a random
 /// factor in `[0, 1)`, so the total sleep budget is bounded above by `B * (2^(N+1) - 2)`.
-fn delay_strategy(config: &RetryConfig) -> impl Iterator<Item = Duration> {
+pub(crate) fn delay_strategy(config: &RetryConfig) -> impl Iterator<Item = Duration> {
     let base_ms = config.base_delay.as_millis().min(u64::MAX as u128) as u64;
     ExponentialBackoff::from_millis(2)
         .factor(base_ms)
@@ -171,7 +183,29 @@ fn delay_strategy(config: &RetryConfig) -> impl Iterator<Item = Duration> {
 /// carries a `RateLimit` reset or `Retry-After` (see [`wait_before_retry`]).
 /// Returns the final `Response` (including non-retryable error statuses) or
 /// a final transport error.
-pub(crate) async fn retry<F, Fut>(config: &RetryConfig, mut f: F) -> Result<Response, ReqwestError>
+pub(crate) async fn retry<F, Fut>(config: &RetryConfig, f: F) -> Result<Response, ReqwestError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Response, ReqwestError>>,
+{
+    retry_when(config, is_transient, f).await
+}
+
+/// Like [`retry`], but only retries failures the server cannot have acted on (see [`is_unsent`]),
+/// for requests that are unsafe to replay.
+pub(crate) async fn retry_unsent<F, Fut>(config: &RetryConfig, f: F) -> Result<Response, ReqwestError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Response, ReqwestError>>,
+{
+    retry_when(config, is_unsent, f).await
+}
+
+async fn retry_when<F, Fut>(
+    config: &RetryConfig,
+    should_retry: fn(&Result<Response, ReqwestError>) -> bool,
+    mut f: F,
+) -> Result<Response, ReqwestError>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<Response, ReqwestError>>,
@@ -181,7 +215,7 @@ where
     let mut attempt = 0usize;
     loop {
         let result = f().await;
-        let transient = is_transient(&result);
+        let transient = should_retry(&result);
         log_attempt(attempt, transient, &result);
 
         if !transient {
