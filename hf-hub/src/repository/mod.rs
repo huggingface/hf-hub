@@ -34,7 +34,7 @@ use bon::bon;
 pub use commits::{CommitAuthor, DiffEntry, GitCommitInfo, GitRefInfo, GitRefs};
 pub use diff::{GitStatus, HFDiffParseError, HFFileDiff};
 #[cfg(not(target_family = "wasm"))]
-pub use files::UploadOperation;
+pub(crate) use files::UploadOperation;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use files::extract_xet_hash;
 pub use files::{

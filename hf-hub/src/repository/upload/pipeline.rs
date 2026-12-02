@@ -1,5 +1,4 @@
-//! Streamed multi-commit pipeline backing [`HFRepository::upload_operations`] and
-//! [`HFRepository::upload_folder`].
+//! Streamed multi-commit pipeline backing [`HFRepository::upload_folder`].
 //!
 //! Mirrors `huggingface_hub`'s upload pipeline: add operations are pulled from a stream,
 //! classified via the `preupload` endpoint in chunks, and grouped into adaptively-sized batches. A coordinator uploads
@@ -325,8 +324,7 @@ impl<T: RepoType> HFRepository<T> {
             && revision != constants::DEFAULT_REVISION
         {
             return Err(HFError::InvalidParameter(format!(
-                "cannot use create_pr=true with revision={revision:?}: pull requests created by upload_operations and \
-                 upload_folder are always opened against the default branch; don't set revision when create_pr=true"
+                "cannot use create_pr=true with revision={revision:?}: pull requests created by upload_folder are always opened against the default branch; don't set revision when create_pr=true"
             )));
         }
         let delete_patterns = params
@@ -639,8 +637,7 @@ impl<T: RepoType> HFRepository<T> {
                 .await?;
             if chosen_transfer.as_deref() != Some("xet") {
                 return Err(HFError::Other(format!(
-                    "the Hub offered {chosen_transfer:?} instead of xet for LFS files; upload_operations and \
-                     upload_folder only support xet transfer"
+                    "the Hub offered {chosen_transfer:?} instead of xet for LFS files; upload_folder only supports xet transfer"
                 )));
             }
             let batch_progress = context
@@ -1335,11 +1332,14 @@ mod tests {
         let capture = Arc::new(LifecycleProgress::default());
         let result = test_client(endpoint.clone())
             .model("owner", "repo")
-            .upload_operations()
-            .operations(two_file_stream())
-            .create_pr(true)
-            .progress(capture.clone())
-            .send()
+            .upload_operations_pipeline(
+                two_file_stream(),
+                UploadOperationsParams {
+                    create_pr: true,
+                    progress: Some(Progress::from(capture.clone() as Arc<dyn ProgressHandler>)),
+                    ..upload_params()
+                },
+            )
             .await;
         assert!(matches!(result, Err(HFError::Forbidden { .. })), "got {result:?}");
         let requests = requests.lock().unwrap().clone();
@@ -1366,11 +1366,14 @@ mod tests {
         let client = crate::HFClient::builder().endpoint("http://127.0.0.1:9").build().unwrap();
         let result = client
             .model("owner", "repo")
-            .upload_operations()
-            .operations(two_file_stream())
-            .revision("dev")
-            .create_pr(true)
-            .send()
+            .upload_operations_pipeline(
+                two_file_stream(),
+                UploadOperationsParams {
+                    revision: Some("dev".to_string()),
+                    create_pr: true,
+                    ..upload_params()
+                },
+            )
             .await;
         assert!(matches!(result, Err(HFError::InvalidParameter(_))));
     }
@@ -1380,10 +1383,13 @@ mod tests {
         let client = crate::HFClient::builder().endpoint("http://127.0.0.1:9").build().unwrap();
         let result = client
             .model("owner", "repo")
-            .upload_operations()
-            .operations(two_file_stream())
-            .delete_patterns(vec!["a[".to_string()])
-            .send()
+            .upload_operations_pipeline(
+                two_file_stream(),
+                UploadOperationsParams {
+                    delete_patterns: Some(vec!["a[".to_string()]),
+                    ..upload_params()
+                },
+            )
             .await;
         assert!(
             matches!(&result, Err(HFError::InvalidParameter(message)) if message.contains("\"a[\"")),
@@ -1887,11 +1893,14 @@ mod tests {
         let (endpoint, _, _) = spawn_hub(hub).await;
         test_client(endpoint)
             .model("owner", "repo")
-            .upload_operations()
-            .operations(two_file_stream())
-            .create_pr(true)
-            .maybe_commit_description(description)
-            .send()
+            .upload_operations_pipeline(
+                two_file_stream(),
+                UploadOperationsParams {
+                    create_pr: true,
+                    commit_description: description.map(str::to_owned),
+                    ..upload_params()
+                },
+            )
             .await
             .unwrap();
         let bodies = discussion_bodies.lock().unwrap().clone();
