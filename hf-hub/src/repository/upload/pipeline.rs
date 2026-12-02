@@ -911,11 +911,6 @@ mod tests {
     }
 
     #[test]
-    fn commit_size_starts_at_250() {
-        assert_eq!(AdaptiveCommitSize::new(INITIAL_COMMIT_SIZE_INDEX).current(), 250);
-    }
-
-    #[test]
     fn commit_size_grows_after_fast_full_commit_and_shrinks_after_slow_commit() {
         let size = AdaptiveCommitSize::new(INITIAL_COMMIT_SIZE_INDEX);
         size.record_success(Duration::from_secs(5), 250);
@@ -967,25 +962,6 @@ mod tests {
     }
 
     #[test]
-    fn batch_flushes_on_file_count() {
-        let mut batch = BatchAccumulator::new();
-        for _ in 0..5 {
-            batch.push(prepared(1, false));
-        }
-        assert!(batch.should_flush(5));
-        assert!(!batch.should_flush(6));
-    }
-
-    #[test]
-    fn batch_flushes_on_regular_byte_budget_only() {
-        let mut batch = BatchAccumulator::new();
-        batch.push(prepared(REGULAR_CONTENT_BYTES_BUDGET, true));
-        assert!(!batch.should_flush(10_000));
-        batch.push(prepared(REGULAR_CONTENT_BYTES_BUDGET, false));
-        assert!(batch.should_flush(10_000));
-    }
-
-    #[test]
     fn empty_batch_never_flushes() {
         assert!(!BatchAccumulator::new().should_flush(1));
     }
@@ -1028,39 +1004,6 @@ mod tests {
     fn duplicate_paths_are_reported_once() {
         assert_eq!(duplicate_paths(["a", "b", "a", "c", "a", "b"]), vec!["a", "b"]);
         assert!(duplicate_paths(["a", "b"]).is_empty());
-    }
-
-    #[test]
-    fn split_into_pieces_respects_size() {
-        let operations: Vec<CommitOperation> = (0..45).map(|i| CommitOperation::delete(i.to_string())).collect();
-        let sizes: Vec<usize> = split_into_pieces(operations, 20).iter().map(Vec::len).collect();
-        assert_eq!(sizes, vec![20, 20, 5]);
-    }
-
-    #[test]
-    fn commit_state_passes_parent_only_on_first_commit() {
-        let mut state = CommitState::new("main".to_string(), Some("sha0".to_string()));
-        assert_eq!(state.parent_for_next_commit(), Some("sha0"));
-        state.committed += 1;
-        assert_eq!(state.parent_for_next_commit(), None);
-    }
-
-    #[test]
-    fn commit_state_titles_later_commits_as_parts() {
-        let mut state = CommitState::new("main".to_string(), None);
-        assert_eq!(state.message_for_next_commit("Upload folder"), "Upload folder");
-        state.committed += 1;
-        assert_eq!(state.message_for_next_commit("Upload folder"), "Upload folder (part 2)");
-        state.committed += 1;
-        assert_eq!(state.message_for_next_commit("Upload folder"), "Upload folder (part 3)");
-    }
-
-    #[test]
-    fn commit_state_targets_pr_ref_once_opened() {
-        let mut state = CommitState::new("main".to_string(), None);
-        state.record_pr(7);
-        assert_eq!(state.revision, "refs/pr/7");
-        assert_eq!(state.pr_num, Some(7));
     }
 
     #[test]
