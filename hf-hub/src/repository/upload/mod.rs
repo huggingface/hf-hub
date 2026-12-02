@@ -1,11 +1,10 @@
 //! Repository commit, upload, and delete builders.
 //!
-//! Builders on [`HFRepository`] for mutating repo contents. Every change except `upload_operations` /
-//! `upload_folder` goes through a single commit:
+//! Builders on [`HFRepository`] for mutating repo contents. Every change except `upload_folder` goes
+//! through a single commit:
 //!
 //! - [`HFRepository::create_commit`] — low-level: arbitrary mix of [`CommitOperation`] entries in one commit.
 //! - [`HFRepository::upload_file`] — upload one file (bytes or local path) as a single-add commit.
-//! - [`HFRepository::upload_operations`] — upload a stream of add operations, split across several commits as needed.
 //! - [`HFRepository::upload_folder`] — recursively upload a local folder, with allow/ignore globs matched against
 //!   `folder_path`-relative paths and `delete_patterns` globs matched against remote paths relative to `path_in_repo`.
 //!   Large folders are split across several commits.
@@ -28,8 +27,6 @@ use std::path::PathBuf;
 
 use base64::Engine;
 use bon::bon;
-#[cfg(not(target_family = "wasm"))]
-use futures::Stream;
 use futures::stream::StreamExt;
 #[cfg(not(target_family = "wasm"))]
 use sha1::Sha1;
@@ -70,7 +67,7 @@ struct UploadFileParams {
     progress: Option<Progress>,
 }
 
-/// Internal options struct for [`HFRepository::upload_operations`] and [`HFRepository::upload_folder`].
+/// Internal options struct for [`HFRepository::upload_folder`]'s multi-commit pipeline.
 #[cfg(not(target_family = "wasm"))]
 struct UploadOperationsParams {
     revision: Option<String>,
@@ -899,90 +896,13 @@ impl<T: RepoType> HFRepository<T> {
         .await
     }
 
-    /// Upload a stream of files to a repository, split across as many commits as needed.
-    ///
-    /// Operations are pulled from `operations` incrementally, so the full set never has to be known
-    /// (or held in memory) upfront. They are classified in chunks and grouped into sequential commits whose
-    /// size adapts to how fast the Hub accepts them, with LFS content for the next commit uploading while
-    /// the current one is created. Each commit reports [`UploadEvent::CommitCompleted`], and the
-    /// returned [`CommitInfo`] describes the last one. Because totals are discovered as the stream is
-    /// consumed, [`UploadEvent::Start`] reports zero and `total_bytes` in [`UploadEvent::Progress`] grows
-    /// as operations are read.
-    ///
-    /// Each `path_in_repo` may start with `/` or `./` (stripped); a path containing a `.` or `..`
-    /// segment or inside a `.git` folder fails with [`crate::HFError::InvalidParameter`] when it is read
-    /// from the stream. Files whose content already matches the remote, or that the Hub reports as
-    /// ignored, are skipped. `delete_patterns` are matched against full repository paths; see
-    /// [`HFRepository::upload_folder`] for when deletes are committed and for `create_pr` and resume
-    /// semantics, which are identical.
-    ///
-    /// # Parameters
-    ///
-    /// - `operations` (required): stream of files to upload.
-    /// - `revision`: branch to upload to. Defaults to the main branch.
-    /// - `commit_message`, `commit_description`: commit metadata.
-    /// - `create_pr` (default `false`): open a pull request and commit every batch to it. Cannot be combined with a
-    ///   non-default `revision`.
-    /// - `parent_commit`: expected parent commit SHA, checked on the first commit only.
-    /// - `delete_patterns`: globs of remote files (full repository paths) to delete in the final commit.
-    /// - `progress`: optional progress handler.
-    ///
-    /// A repository-root `.gitignore` in the stream is forwarded to the Hub's ignore checks from the
-    /// preupload batch it arrives in onward; files classified before it use the hosted `.gitignore`.
-    #[cfg(not(target_family = "wasm"))]
-    #[builder(finish_fn = send)]
-    pub async fn upload_operations<S>(
-        &self,
-        /// Stream of files to upload.
-        operations: S,
-        /// Branch to upload to. Defaults to the main branch.
-        #[builder(into)]
-        revision: Option<String>,
-        /// Commit message.
-        #[builder(into)]
-        commit_message: Option<String>,
-        /// Extended description for the commit.
-        #[builder(into)]
-        commit_description: Option<String>,
-        /// Create a pull request instead of committing directly.
-        #[builder(default)]
-        create_pr: bool,
-        /// Expected parent commit SHA, checked on the first commit only.
-        #[builder(into)]
-        parent_commit: Option<String>,
-        /// Globs of remote files (full repository paths) to delete in the final commit.
-        delete_patterns: Option<Vec<String>>,
-        /// Progress handler.
-        #[builder(into)]
-        progress: Option<Progress>,
-    ) -> HFResult<CommitInfo>
-    where
-        S: Stream<Item = HFResult<UploadOperation>> + Send + 'static,
-    {
-        Box::pin(self.upload_operations_pipeline(
-            Box::pin(operations),
-            UploadOperationsParams {
-                revision,
-                commit_message,
-                commit_description,
-                create_pr,
-                parent_commit,
-                delete_patterns,
-                delete_root: String::new(),
-                gitignore: None,
-                progress,
-            },
-        ))
-        .await
-    }
-
     /// Upload a local folder to a repository.
     ///
-    /// The folder is walked recursively and its files are fed to the same pipeline as
-    /// [`HFRepository::upload_operations`]. A small folder lands as a single commit; a large one is split across
-    /// several sequential commits whose size adapts to how fast the Hub accepts them (mirroring `huggingface_hub`),
-    /// with LFS content for the next commit uploading while the current one is created. Each commit reports
-    /// [`UploadEvent::CommitCompleted`], and the returned [`CommitInfo`] describes the last one.
+    /// The folder is walked recursively and its files are fed to a multi-commit pipeline. A small folder lands as a
+    /// single commit; a large one is split across several sequential commits whose size adapts to how fast the Hub
+    /// accepts them (mirroring `huggingface_hub`), with LFS content for the next commit uploading while the current
+    /// one is created. Each commit reports [`UploadEvent::CommitCompleted`], and the returned [`CommitInfo`]
+    /// describes the last one.
     ///
     /// Later commits are titled `"{commit_message} (part N)"`. `parent_commit`, if set, only guards the
     /// first commit. Files whose content already matches the remote, or that the Hub reports as ignored,
@@ -1238,35 +1158,6 @@ impl<T: RepoType> crate::blocking::HFRepositorySync<T> {
                 .maybe_commit_description(commit_description)
                 .create_pr(create_pr)
                 .maybe_parent_commit(parent_commit)
-                .maybe_progress(progress)
-                .send(),
-        )
-    }
-
-    /// Blocking counterpart of [`HFRepository::upload_operations`]. Takes the operations as a
-    /// `Vec`; see the async method for parameters and behavior.
-    #[builder(finish_fn = send, derive(Debug, Clone))]
-    pub fn upload_operations(
-        &self,
-        operations: Vec<UploadOperation>,
-        #[builder(into)] revision: Option<String>,
-        #[builder(into)] commit_message: Option<String>,
-        #[builder(into)] commit_description: Option<String>,
-        #[builder(default)] create_pr: bool,
-        #[builder(into)] parent_commit: Option<String>,
-        delete_patterns: Option<Vec<String>>,
-        #[builder(into)] progress: Option<Progress>,
-    ) -> HFResult<CommitInfo> {
-        self.runtime.block_on(
-            self.inner
-                .upload_operations()
-                .operations(futures::stream::iter(operations.into_iter().map(Ok)))
-                .maybe_revision(revision)
-                .maybe_commit_message(commit_message)
-                .maybe_commit_description(commit_description)
-                .create_pr(create_pr)
-                .maybe_parent_commit(parent_commit)
-                .maybe_delete_patterns(delete_patterns)
                 .maybe_progress(progress)
                 .send(),
         )
