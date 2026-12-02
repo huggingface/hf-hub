@@ -526,16 +526,11 @@ impl<T: RepoType> HFRepository<T> {
             params.commit_description.as_deref(),
             &params.progress,
         ));
-        // A committer failure stops the coordinator right away. A coordinator failure drops its job
-        // sender, so the committer still lands the batches already handed to it before exiting.
+        // Either side failing stops the other right away, like `huggingface_hub`: queued and in-flight
+        // batches are dropped and their xet uploads aborted.
         let result = match futures::future::select(coordinator, committer).await {
             futures::future::Either::Left((Ok(()), committer)) => committer.await,
-            futures::future::Either::Left((Err(err), committer)) => {
-                if let Err(commit_err) = committer.await {
-                    tracing::warn!(error = %commit_err, "committing already-uploaded batches failed after upload error");
-                }
-                Err(err)
-            },
+            futures::future::Either::Left((Err(err), _)) => Err(err),
             // The committer can only finish first by failing: otherwise it waits for the coordinator's job sender.
             futures::future::Either::Right((result, _)) => result,
         };
@@ -1322,6 +1317,8 @@ mod tests {
         discussion_bodies: Arc<Mutex<Vec<serde_json::Value>>>,
         /// Every `preupload` request body received.
         preupload_bodies: Arc<Mutex<Vec<serde_json::Value>>>,
+        /// How long the commit endpoint waits before answering.
+        commit_delay: Duration,
     }
 
     impl Default for HubConfig {
@@ -1339,6 +1336,7 @@ mod tests {
                 xet_token_requests: Arc::default(),
                 xet_token_peak: Arc::default(),
                 drop_from_preupload: Vec::new(),
+                commit_delay: Duration::ZERO,
             }
         }
     }
@@ -1446,6 +1444,7 @@ mod tests {
         let mut request_line = head.lines().next().unwrap_or_default().to_string();
         let is_commit = request_line.contains("/commit/");
         if is_commit {
+            tokio::time::sleep(config.commit_delay).await;
             recorded_bodies
                 .lock()
                 .unwrap()
@@ -1858,40 +1857,24 @@ mod tests {
     const SMALLEST_COMMIT_SIZE_INDEX: usize = 0;
 
     #[tokio::test]
-    async fn coordinator_error_still_lands_queued_commit_and_keeps_error_variant() {
-        let (sender, upload, requests, _) = start_tuned_upload(
-            Duration::from_secs(3600),
-            SMALLEST_COMMIT_SIZE_INDEX,
-            HubConfig::default(),
-            upload_params(),
-        )
-        .await;
-        // One file past the target so the full batch is queued before the stream error is read.
+    async fn stream_error_aborts_queued_and_in_flight_commits() {
+        let hub = HubConfig {
+            commit_delay: Duration::from_secs(30),
+            ..HubConfig::default()
+        };
+        let (sender, upload, requests, _) =
+            start_tuned_upload(Duration::from_secs(3600), SMALLEST_COMMIT_SIZE_INDEX, hub, upload_params()).await;
+        // One file past the target so a full batch is handed to the committer before the stream error is read.
         for index in 0..=COMMIT_SIZE_SCALE[0] {
             sender.unbounded_send(add_op(index)).unwrap();
         }
         sender.unbounded_send(Err(HFError::Other("stream broke".to_string()))).unwrap();
-        let result = upload.await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), upload)
+            .await
+            .expect("upload waited for the queued commit instead of aborting")
+            .unwrap();
         assert!(matches!(&result, Err(HFError::Other(message)) if message == "stream broke"), "got {result:?}");
-        assert_eq!(commit_files(&requests), vec![COMMIT_SIZE_SCALE[0]]);
-    }
-
-    #[tokio::test]
-    async fn stream_error_right_after_full_batch_still_lands_that_batch() {
-        let (sender, upload, requests, _) = start_tuned_upload(
-            Duration::from_secs(3600),
-            SMALLEST_COMMIT_SIZE_INDEX,
-            HubConfig::default(),
-            upload_params(),
-        )
-        .await;
-        for index in 0..COMMIT_SIZE_SCALE[0] {
-            sender.unbounded_send(add_op(index)).unwrap();
-        }
-        sender.unbounded_send(Err(HFError::Other("stream broke".to_string()))).unwrap();
-        let result = upload.await.unwrap();
-        assert!(matches!(&result, Err(HFError::Other(message)) if message == "stream broke"), "got {result:?}");
-        assert_eq!(commit_files(&requests), vec![COMMIT_SIZE_SCALE[0]]);
+        assert_eq!(commit_count(&requests), 0);
     }
 
     #[tokio::test]
@@ -2438,6 +2421,7 @@ mod tests {
         for index in 0..=COMMIT_SIZE_SCALE[0] {
             sender.unbounded_send(add_op(index)).unwrap();
         }
+        wait_for_commits(&requests, 1).await;
         sender.unbounded_send(Err(HFError::Other("stream broke".to_string()))).unwrap();
         assert!(upload.await.unwrap().is_err());
         assert_eq!(commit_files(&requests), vec![COMMIT_SIZE_SCALE[0]]);
@@ -2603,7 +2587,7 @@ mod tests {
         if std::fs::read_dir(&locked).is_ok() {
             return;
         }
-        let (endpoint, requests, commit_bodies) = spawn_hub(HubConfig::default()).await;
+        let (endpoint, _, commit_bodies) = spawn_hub(HubConfig::default()).await;
         let result = test_client(endpoint)
             .model("owner", "repo")
             .upload_folder()
@@ -2613,7 +2597,6 @@ mod tests {
             .await;
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(matches!(&result, Err(HFError::LocalIo { path, .. }) if path == &locked), "{result:?}");
-        assert!(!commit_files(&requests).is_empty(), "{requests:?}");
         let bodies = commit_bodies.lock().unwrap().clone();
         assert!(bodies.iter().all(|body| entry_paths(body, "deletedFile").is_empty()));
     }
