@@ -58,6 +58,27 @@ fn env_runs() {
     assert!(stdout.contains("Platform:"));
 }
 
+#[cfg(windows)]
+#[test]
+fn env_resolves_hf_home_from_user_profile() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_hfrs"))
+        .arg("env")
+        .env_remove("HOME")
+        .env_remove("HF_HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let expected = std::path::Path::new(&std::env::var("USERPROFILE").unwrap())
+        .join(".cache")
+        .join("huggingface");
+    assert!(
+        stdout.contains(&format!("Resolved HF home: {}\n", expected.display())),
+        "unexpected env output:\n{stdout}"
+    );
+}
+
 #[test]
 fn help_shows_all_commands() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_hfrs"))

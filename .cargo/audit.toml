@@ -6,10 +6,10 @@
 
 [advisories]
 ignore = [
-    # Unsound `fmt::Pointer` impl in `crossbeam-epoch` 0.9.18, fixed in
-    # 0.9.20. It reaches Cargo.lock only via `criterion` (dev-dependency of
-    # the benches crate), and we never format `Atomic`/`Shared` pointers.
-    # The internal registry mirror does not serve 0.9.20 yet — bump the
-    # lockfile and drop this ignore once it syncs.
-    "RUSTSEC-2026-0204",
+    # `chrono` is unmaintained. Pulled in only transitively via xet-core
+    # (`xet-data`, `xet-runtime`); drop once xet-core migrates off it.
+    "RUSTSEC-2026-0543",
+    # `humantime` is unmaintained. Pulled in only transitively via
+    # `xet-runtime`; drop once xet-core migrates off it.
+    "RUSTSEC-2026-0542",
 ]

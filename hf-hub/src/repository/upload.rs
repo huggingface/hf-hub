@@ -259,19 +259,25 @@ impl<T: RepoType> HFRepository<T> {
 
     #[cfg(not(target_family = "wasm"))]
     async fn upload_folder_impl(&self, params: UploadFolderParams) -> HFResult<CommitInfo> {
-        let mut operations = Vec::new();
+        let folder = params.folder_path.clone();
+        let base_repo_path = params.path_in_repo.clone().unwrap_or_default();
+        let allow_patterns = params.allow_patterns.clone();
+        let ignore_patterns = params.ignore_patterns.clone();
 
-        let folder = &params.folder_path;
-        let base_repo_path = params.path_in_repo.as_deref().unwrap_or("");
-
-        collect_files_recursive(
-            folder,
-            folder,
-            base_repo_path,
-            &params.allow_patterns,
-            &params.ignore_patterns,
-            &mut operations,
-        )?;
+        let mut operations = tokio::task::spawn_blocking(move || -> HFResult<Vec<CommitOperation>> {
+            let mut operations = Vec::new();
+            collect_files_recursive(
+                &folder,
+                &folder,
+                &base_repo_path,
+                &allow_patterns,
+                &ignore_patterns,
+                &mut operations,
+            )?;
+            Ok(operations)
+        })
+        .await
+        .map_err(|e| HFError::Other(format!("Folder walk task failed: {e}")))??;
 
         if let Some(ref delete_patterns) = params.delete_patterns {
             let revision = params.revision.as_deref().unwrap_or(constants::DEFAULT_REVISION);
