@@ -20,7 +20,9 @@ use serde::Deserialize;
 use xet::error::XetError;
 use xet::xet_session::XetFileInfo;
 #[cfg(not(target_family = "wasm"))]
-use xet::xet_session::{Sha256Policy, XetFileDownload, XetFileMetadata, XetFileUpload, XetStreamUpload};
+use xet::xet_session::{
+    GroupProgressReport, Sha256Policy, XetFileDownload, XetFileMetadata, XetFileUpload, XetStreamUpload,
+};
 
 use crate::client::HFClient;
 use crate::error::{HFError, HFResult, XetOperation};
@@ -144,6 +146,14 @@ impl AbortOnDrop {
     fn abort(self) {
         drop(self);
     }
+
+    /// Aborts the task and waits for it to stop, so no callback it was running can fire afterwards.
+    async fn abort_and_join(mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -152,6 +162,18 @@ impl Drop for AbortOnDrop {
         if let Some(handle) = &self.0 {
             handle.abort();
         }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn download_aggregate_progress(report: &GroupProgressReport) -> DownloadEvent {
+    DownloadEvent::AggregateProgress {
+        bytes_completed: report.total_bytes_completed,
+        total_bytes: report.total_bytes,
+        bytes_per_sec: report.total_bytes_completion_rate,
+        transfer_bytes_completed: report.total_transfer_bytes_completed,
+        transfer_bytes: report.total_transfer_bytes,
+        transfer_bytes_per_sec: report.total_transfer_bytes_completion_rate,
     }
 }
 
@@ -170,11 +192,7 @@ fn spawn_download_progress_poller(
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
             let report = group.progress();
-            handler.emit(DownloadEvent::AggregateProgress {
-                bytes_completed: report.total_bytes_completed,
-                total_bytes: report.total_bytes,
-                bytes_per_sec: report.total_bytes_completion_rate,
-            });
+            handler.emit(download_aggregate_progress(&report));
 
             let mut files = Vec::new();
 
@@ -646,8 +664,9 @@ impl<T: RepoType> HFRepository<T> {
         let poll_handle = spawn_download_progress_poller(progress, &group, Arc::clone(&tracked));
 
         let result = group.finish().await;
-        poll_handle.abort();
-        result.map_err(|e| HFError::xet(XetOperation::Download, e))?;
+        poll_handle.abort_and_join().await;
+        let report = result.map_err(|e| HFError::xet(XetOperation::Download, e))?;
+        progress.emit(download_aggregate_progress(&report.progress));
         emit_remaining_completes(progress, &tracked);
 
         Ok(dest_path)
@@ -714,8 +733,9 @@ impl<T: RepoType> HFRepository<T> {
         let poll_handle = spawn_download_progress_poller(progress, &group, Arc::clone(&tracked));
 
         let result = group.finish().await;
-        poll_handle.abort();
-        result.map_err(|e| HFError::xet(XetOperation::Download, e))?;
+        poll_handle.abort_and_join().await;
+        let report = result.map_err(|e| HFError::xet(XetOperation::Download, e))?;
+        progress.emit(download_aggregate_progress(&report.progress));
         emit_remaining_completes(progress, &tracked);
 
         std::fs::rename(&incomplete_path, path)?;
@@ -791,8 +811,9 @@ impl<T: RepoType> HFRepository<T> {
         let poll_handle = spawn_download_progress_poller(progress, &group, Arc::clone(&tracked));
 
         let result = group.finish().await;
-        poll_handle.abort();
-        result.map_err(|e| HFError::xet(XetOperation::BatchDownload, e))?;
+        poll_handle.abort_and_join().await;
+        let report = result.map_err(|e| HFError::xet(XetOperation::BatchDownload, e))?;
+        progress.emit(download_aggregate_progress(&report.progress));
         emit_remaining_completes(progress, &tracked);
 
         for (incomplete, final_path) in &incomplete_paths {
@@ -923,8 +944,9 @@ impl crate::buckets::HFBucket {
         let poll_handle = spawn_download_progress_poller(progress, &group, Arc::clone(&tracked));
 
         let result = group.finish().await;
-        poll_handle.abort();
-        result.map_err(|e| HFError::xet(XetOperation::BucketBatchDownload, e))?;
+        poll_handle.abort_and_join().await;
+        let report = result.map_err(|e| HFError::xet(XetOperation::BucketBatchDownload, e))?;
+        progress.emit(download_aggregate_progress(&report.progress));
         emit_remaining_completes(progress, &tracked);
 
         for (incomplete, final_path) in &incomplete_paths {
@@ -1069,8 +1091,15 @@ impl<T: RepoType> HFRepository<T> {
 #[cfg(test)]
 mod tests {
     use xet::error::XetError;
+    #[cfg(not(target_family = "wasm"))]
+    use xet::xet_session::GroupProgressReport;
 
-    use super::*;
+    use super::is_session_poisoned;
+    #[cfg(not(target_family = "wasm"))]
+    use super::{AbortOnDrop, download_aggregate_progress};
+    use crate::error::{HFError, XetOperation};
+    #[cfg(not(target_family = "wasm"))]
+    use crate::progress::DownloadEvent;
 
     #[test]
     fn test_session_poisoned_positive() {
@@ -1159,5 +1188,40 @@ mod tests {
     #[tokio::test]
     async fn test_abort_on_drop_without_task_is_inert() {
         AbortOnDrop(None).abort();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_abort_and_join_waits_for_task_teardown() {
+        let (guard, mut rx) = spawn_never_ending_task();
+        guard.abort_and_join().await;
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed)));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_download_aggregate_progress_keeps_transfer_separate_from_reconstruction() {
+        let report = GroupProgressReport {
+            total_bytes: 4_000,
+            total_bytes_completed: 100,
+            total_bytes_completion_rate: Some(10.0),
+            total_transfer_bytes: 500,
+            total_transfer_bytes_completed: 250,
+            total_transfer_bytes_completion_rate: Some(25.0),
+            ..Default::default()
+        };
+        let DownloadEvent::AggregateProgress {
+            bytes_completed,
+            total_bytes,
+            bytes_per_sec,
+            transfer_bytes_completed,
+            transfer_bytes,
+            transfer_bytes_per_sec,
+        } = download_aggregate_progress(&report)
+        else {
+            panic!("expected aggregate download progress");
+        };
+        assert_eq!((bytes_completed, total_bytes, bytes_per_sec), (100, 4_000, Some(10.0)));
+        assert_eq!((transfer_bytes_completed, transfer_bytes, transfer_bytes_per_sec), (250, 500, Some(25.0)));
     }
 }
