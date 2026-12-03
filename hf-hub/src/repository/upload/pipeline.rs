@@ -897,7 +897,7 @@ impl<T: RepoType> HFRepository<T> {
                 let started_at = Instant::now();
                 let result = self
                     .create_commit_impl(CreateCommitParams {
-                        operations: Cow::Borrowed(&operations),
+                        operations: &operations,
                         commit_message: state.message_for_next_commit(commit_message).into_owned(),
                         commit_description: commit_description.map(str::to_owned),
                         revision: Some(state.revision.clone()),
