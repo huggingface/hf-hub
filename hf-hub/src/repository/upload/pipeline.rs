@@ -11,15 +11,14 @@
 //! commit). With `create_pr`, the pull request is opened right
 //! before the first commit and every commit targets its `refs/pr/N` ref.
 
-use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures::channel::mpsc;
-use futures::{FutureExt, SinkExt, Stream, StreamExt, TryStreamExt};
+use futures::stream::BoxStream;
+use futures::{FutureExt, SinkExt, StreamExt, TryStreamExt};
 use globset::GlobSet;
 use serde::Deserialize;
 use xet::xet_session::XetFileInfo;
@@ -36,7 +35,7 @@ use crate::repository::{
 };
 use crate::retry::RetryConfig;
 
-pub(super) type UploadOperationStream = Pin<Box<dyn Stream<Item = HFResult<UploadOperation>> + Send>>;
+pub(super) type UploadOperationStream = BoxStream<'static, HFResult<UploadOperation>>;
 
 /// Files classified per `preupload` call.
 const PREUPLOAD_BATCH_SIZE: usize = 256;
@@ -202,11 +201,11 @@ impl CommitState {
         }
     }
 
-    fn message_for_next_commit<'a>(&self, commit_message: &'a str) -> Cow<'a, str> {
+    fn message_for_next_commit(&self, commit_message: &str) -> String {
         if self.committed == 0 {
-            Cow::Borrowed(commit_message)
+            commit_message.to_owned()
         } else {
-            Cow::Owned(format!("{commit_message} (part {})", self.committed + 1))
+            format!("{commit_message} (part {})", self.committed + 1)
         }
     }
 }
@@ -898,7 +897,7 @@ impl<T: RepoType> HFRepository<T> {
                 let result = self
                     .create_commit_impl(CreateCommitParams {
                         operations: &operations,
-                        commit_message: state.message_for_next_commit(commit_message).into_owned(),
+                        commit_message: state.message_for_next_commit(commit_message),
                         commit_description: commit_description.map(str::to_owned),
                         revision: Some(state.revision.clone()),
                         create_pr: false,
