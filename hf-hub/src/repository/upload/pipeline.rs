@@ -21,6 +21,7 @@ use futures::stream::BoxStream;
 use futures::{FutureExt, SinkExt, StreamExt, TryStreamExt};
 use globset::GlobSet;
 use serde::Deserialize;
+use tokio_util::task::AbortOnDropHandle;
 use xet::xet_session::XetFileInfo;
 
 use super::walk::compile_patterns;
@@ -382,27 +383,11 @@ struct PendingLfs {
     remote_oid: Option<String>,
 }
 
-/// A batch's xet upload, running in the background from the moment the batch is sealed. Aborted when
-/// dropped, so a failed upload stops the batches still uploading behind it.
-struct UploadTask(tokio::task::JoinHandle<HFResult<Vec<XetFileInfo>>>);
-
-impl Drop for UploadTask {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-impl UploadTask {
-    async fn join(mut self) -> HFResult<Vec<XetFileInfo>> {
-        (&mut self.0)
-            .await
-            .map_err(|e| HFError::Other(format!("xet upload task failed: {e}")))?
-    }
-}
-
 struct LfsBatch {
     files: Vec<PendingLfs>,
-    upload: UploadTask,
+    /// Running from the moment the batch is sealed; aborted when dropped, so a failed upload stops the
+    /// batches still uploading behind it.
+    upload: AbortOnDropHandle<HFResult<Vec<XetFileInfo>>>,
     progress_id: Option<u64>,
 }
 
@@ -827,7 +812,7 @@ impl<T: RepoType> HFRepository<T> {
             tokio::spawn(async move { repository.xet_upload(&xet_files, &revision, create_pr, &batch_progress).await });
         job.lfs = Some(LfsBatch {
             files: lfs_files,
-            upload: UploadTask(upload),
+            upload: AbortOnDropHandle::new(upload),
             progress_id,
         });
         job
@@ -859,7 +844,12 @@ impl<T: RepoType> HFRepository<T> {
                 progress_id: id,
             }) = lfs
             {
-                let resolved = resolve_lfs_uploads(files, upload.join().await?)?;
+                let resolved = resolve_lfs_uploads(
+                    files,
+                    upload
+                        .await
+                        .map_err(|e| HFError::Other(format!("xet upload task failed: {e}")))??,
+                )?;
                 report_skipped(progress, resolved.unchanged, 0);
                 regular_adds.extend(resolved.adds);
                 lfs_uploaded = resolved.uploaded;
