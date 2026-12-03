@@ -232,6 +232,16 @@ pub enum HFError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
 
+    /// Filesystem I/O error on a known local path.
+    #[error("I/O error on {}: {source}", path.display())]
+    LocalIo {
+        /// Local path the failed operation was acting on.
+        path: std::path::PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+
     /// JSON serialization or deserialization error.
     #[error(transparent)]
     Json(#[from] serde_json::Error),
