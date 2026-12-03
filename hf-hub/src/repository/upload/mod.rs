@@ -31,8 +31,6 @@ use futures::stream::StreamExt;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
-#[cfg(not(target_family = "wasm"))]
-use super::UploadOperation;
 use super::{AddSource, CommitInfo, CommitOperation, HFRepository, RepoTreeEntry, RepoType};
 use crate::client::encode_ref;
 use crate::error::{HFError, HFResult};
@@ -896,11 +894,11 @@ impl<T: RepoType> HFRepository<T> {
 
     /// Upload a local folder to a repository.
     ///
-    /// The folder is walked recursively and its files are fed to a multi-commit pipeline. A small folder lands as a
-    /// single commit; a large one is split across several sequential commits whose size adapts to how fast the Hub
-    /// accepts them (mirroring `huggingface_hub`), with LFS content for the next commit uploading while the current
-    /// one is created. Each commit reports [`UploadEvent::CommitCompleted`], and the returned [`CommitInfo`]
-    /// describes the last one.
+    /// The folder is walked on the blocking thread pool in chunks pulled by a multi-commit pipeline, so hashing,
+    /// uploading and committing start before the walk finishes. A small folder lands as a single commit; a large one
+    /// is split across several sequential commits whose size adapts to how fast the Hub accepts them (mirroring
+    /// `huggingface_hub`), with LFS content for the next commit uploading while the current one is created. Each
+    /// commit reports [`UploadEvent::CommitCompleted`], and the returned [`CommitInfo`] describes the last one.
     ///
     /// Later commits are titled `"{commit_message} (part N)"`. `parent_commit`, if set, only guards the
     /// first commit. Files whose content already matches the remote, or that the Hub reports as ignored,
@@ -919,7 +917,10 @@ impl<T: RepoType> HFRepository<T> {
     /// Combining `create_pr` with a non-default `revision` fails with [`crate::HFError::InvalidParameter`].
     ///
     /// The upload is not atomic: if it fails midway, commits that already landed stay on the
-    /// target ref and the original error is returned. Re-running with the same arguments resumes
+    /// target ref and the original error is returned. Because the walk streams, this includes a local
+    /// read error partway through the walk ([`crate::HFError::LocalIo`] naming the path): batches
+    /// committed before it stay, but no deletes are made. Directories removed before the walk
+    /// reads them are skipped. Re-running with the same arguments resumes
     /// cheaply: already-committed files are skipped as unchanged and previously uploaded xet data is
     /// deduplicated. When a pull request was opened, a warning logs how to resume into it: re-run
     /// with `revision = "refs/pr/N"` and without `create_pr` (re-running with `create_pr = true`
@@ -1004,16 +1005,11 @@ impl<T: RepoType> HFRepository<T> {
             None
         };
         let walk_prefix = repo_prefix.clone();
-        let add_operations = tokio::task::spawn_blocking(move || -> HFResult<Vec<UploadOperation>> {
-            walk::ensure_directory(&folder_path)?;
-            let mut operations = Vec::new();
-            walk::collect_files_recursive(&folder_path, "", &walk_prefix, &filter, &mut operations)?;
-            Ok(operations)
-        })
-        .await
-        .map_err(|e| HFError::Other(format!("Folder walk task failed: {e}")))??;
+        let walker = tokio::task::spawn_blocking(move || walk::FolderWalker::new(&folder_path, walk_prefix, filter))
+            .await
+            .map_err(|e| HFError::Other(format!("Folder walk task failed: {e}")))??;
         Box::pin(self.upload_operations_pipeline(
-            Box::pin(futures::stream::iter(add_operations.into_iter().map(Ok))),
+            Box::pin(walker.into_stream()),
             UploadOperationsParams {
                 revision,
                 commit_message: Some(commit_message.unwrap_or_else(|| "Upload folder".to_string())),
