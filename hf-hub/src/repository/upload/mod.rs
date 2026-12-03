@@ -17,7 +17,6 @@ mod pipeline;
 #[cfg(not(target_family = "wasm"))]
 mod walk;
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 #[cfg(not(target_family = "wasm"))]
@@ -41,7 +40,7 @@ use crate::{constants, retry};
 /// Internal options struct for [`HFRepository::create_commit`]. Built by the bon-generated
 /// `create_commit()` builder.
 struct CreateCommitParams<'a> {
-    operations: Cow<'a, [CommitOperation]>,
+    operations: &'a [CommitOperation],
     commit_message: String,
     commit_description: Option<String>,
     revision: Option<String>,
@@ -225,11 +224,10 @@ impl<T: RepoType> HFRepository<T> {
             .unwrap_or_else(|| format!("Upload {}", params.path_in_repo));
 
         self.create_commit_impl(CreateCommitParams {
-            operations: vec![CommitOperation::Add {
+            operations: &[CommitOperation::Add {
                 path_in_repo: params.path_in_repo.clone(),
                 source: params.source.clone(),
-            }]
-            .into(),
+            }],
             commit_message,
             commit_description: params.commit_description.clone(),
             revision: params.revision.clone(),
@@ -248,7 +246,7 @@ impl<T: RepoType> HFRepository<T> {
             .unwrap_or_else(|| format!("Delete {}", params.path_in_repo));
 
         self.create_commit_impl(CreateCommitParams {
-            operations: vec![CommitOperation::delete(params.path_in_repo.clone())].into(),
+            operations: &[CommitOperation::delete(params.path_in_repo.clone())],
             commit_message,
             commit_description: None,
             revision: params.revision.clone(),
@@ -288,7 +286,7 @@ impl<T: RepoType> HFRepository<T> {
             .unwrap_or_else(|| format!("Delete {}", params.path_in_repo));
 
         self.create_commit_impl(CreateCommitParams {
-            operations: operations.into(),
+            operations: &operations,
             commit_message,
             commit_description: None,
             revision: Some(revision.to_string()),
@@ -830,7 +828,7 @@ impl<T: RepoType> HFRepository<T> {
         progress: Option<Progress>,
     ) -> HFResult<CommitInfo> {
         Box::pin(self.create_commit_impl(CreateCommitParams {
-            operations: operations.into(),
+            operations: &operations,
             commit_message,
             commit_description,
             revision,
