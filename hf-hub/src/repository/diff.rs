@@ -156,12 +156,9 @@ fn parse_hf_diff_line(line: &str) -> Result<HFFileDiff, HFDiffParseError> {
     let line = line.get(i + 1..).ok_or_else(fmt_err)?;
     // skip :000000 000000 & space
     let line = line.get(15..).ok_or_else(fmt_err)?;
-    let old_blob_id = line.get(..40).ok_or_else(fmt_err)?.to_owned();
-    // skip sha1;0{40}, ... & space
-    let line = line.get(44..).ok_or_else(fmt_err)?;
-    let new_blob_id = line.get(..40).ok_or_else(fmt_err)?.to_owned();
-    // skip sha1;0{40}, ... & space
-    let line = line.get(44..).ok_or_else(fmt_err)?;
+    // Object ids are 40 hex chars on SHA-1 repos and 64 on SHA-256, each followed by `... `
+    let (old_blob_id, line) = line.split_once("... ").ok_or_else(fmt_err)?;
+    let (new_blob_id, line) = line.split_once("... ").ok_or_else(fmt_err)?;
     let status = line.chars().next().ok_or_else(fmt_err)?.into();
     let line = line.get(1..).ok_or_else(fmt_err)?;
     // skip optional score digits 1-3 chars & \t
@@ -200,8 +197,8 @@ fn parse_hf_diff_line(line: &str) -> Result<HFFileDiff, HFDiffParseError> {
     };
 
     Ok(HFFileDiff {
-        old_blob_id,
-        new_blob_id,
+        old_blob_id: old_blob_id.to_owned(),
+        new_blob_id: new_blob_id.to_owned(),
         status,
         file_path,
         new_file_path,
@@ -262,6 +259,22 @@ mod tests {
                 new_file_path: None,
                 is_binary: false,
                 new_file_size: 2305,
+            }
+        );
+    }
+
+    #[test]
+    fn modified_hf_diff_sha256() {
+        assert_eq!(
+            parse_hf_diff_line("T 7\t:100644 100644 2cf8d83d9ee29543b34a87727421fdecb7e3f3a183d337639025de576db9ebb4... bb7453659ced8100324e1377f9b4388f5740236bb8be1ffb27d2a74940422963... M\ta.txt").unwrap(),
+            HFFileDiff {
+                old_blob_id: "2cf8d83d9ee29543b34a87727421fdecb7e3f3a183d337639025de576db9ebb4".to_owned(),
+                new_blob_id: "bb7453659ced8100324e1377f9b4388f5740236bb8be1ffb27d2a74940422963".to_owned(),
+                status: GitStatus::Modification,
+                file_path: "a.txt".to_owned(),
+                new_file_path: None,
+                is_binary: false,
+                new_file_size: 7,
             }
         );
     }
