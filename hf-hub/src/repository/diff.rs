@@ -60,12 +60,14 @@ pub enum HFDiffParseError {
 /// path while [`file_path`](Self::file_path) remains the source path.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct HFFileDiff {
-    /// Blob id for the file before the change.
+    /// Blob id for the file before the change: 40 hex chars on SHA-1 repos,
+    /// 64 on SHA-256 repos.
     ///
     /// For additions this is typically all zeroes because there is no previous
     /// blob.
     pub old_blob_id: String,
-    /// Blob id for the file after the change.
+    /// Blob id for the file after the change, in the same format as
+    /// [`old_blob_id`](Self::old_blob_id).
     ///
     /// For deletions this is typically all zeroes because there is no new
     /// blob.
@@ -127,6 +129,10 @@ impl From<char> for GitStatus {
     }
 }
 
+fn is_object_id(id: &str) -> bool {
+    matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Parse a single line of HF raw diff output into an `HFFileDiff`.
 ///
 /// Format reference: <https://git-scm.com/docs/diff-format#_raw_output_format>
@@ -159,6 +165,9 @@ fn parse_hf_diff_line(line: &str) -> Result<HFFileDiff, HFDiffParseError> {
     // Object ids are 40 hex chars on SHA-1 repos and 64 on SHA-256, each followed by `... `
     let (old_blob_id, line) = line.split_once("... ").ok_or_else(fmt_err)?;
     let (new_blob_id, line) = line.split_once("... ").ok_or_else(fmt_err)?;
+    if !is_object_id(old_blob_id) || !is_object_id(new_blob_id) || old_blob_id.len() != new_blob_id.len() {
+        return Err(fmt_err());
+    }
     let status = line.chars().next().ok_or_else(fmt_err)?.into();
     let line = line.get(1..).ok_or_else(fmt_err)?;
     // skip optional score digits 1-3 chars & \t
@@ -280,6 +289,26 @@ mod tests {
     }
 
     #[test]
+    fn added_hf_diff_sha256() {
+        let d = parse_hf_diff_line("T 7\t:000000 100644 0000000000000000000000000000000000000000000000000000000000000000... bb7453659ced8100324e1377f9b4388f5740236bb8be1ffb27d2a74940422963... A\ta.txt").unwrap();
+        assert_eq!(d.status, GitStatus::Addition);
+        assert_eq!(d.old_blob_id, "0".repeat(64));
+        assert_eq!(d.new_blob_id, "bb7453659ced8100324e1377f9b4388f5740236bb8be1ffb27d2a74940422963");
+        assert_eq!(d.file_path, "a.txt");
+        assert_eq!(d.new_file_path, None);
+    }
+
+    #[test]
+    fn rename_with_score_sha256() {
+        let d = parse_hf_diff_line("T 7\t:100644 100644 2cf8d83d9ee29543b34a87727421fdecb7e3f3a183d337639025de576db9ebb4... bb7453659ced8100324e1377f9b4388f5740236bb8be1ffb27d2a74940422963... R087\told/a.txt\tnew/a.txt").unwrap();
+        assert_eq!(d.status, GitStatus::Rename);
+        assert_eq!(d.old_blob_id, "2cf8d83d9ee29543b34a87727421fdecb7e3f3a183d337639025de576db9ebb4");
+        assert_eq!(d.new_blob_id, "bb7453659ced8100324e1377f9b4388f5740236bb8be1ffb27d2a74940422963");
+        assert_eq!(d.file_path, "old/a.txt");
+        assert_eq!(d.new_file_path, Some("new/a.txt".to_owned()));
+    }
+
+    #[test]
     fn binary_copy_with_score() {
         assert_eq!(
             parse_hf_diff_line("B 421211\t:100644 100644 97e7432a448baa9e97ec5e4f03c57b09b8e116ed... 0000000000000000000000000000000000000000... C68\tapps/scan_orchestrator/src/dispatcher.rs apps/scan_orchestrator/src/blob").unwrap(),
@@ -385,6 +414,32 @@ mod tests {
     fn truncated_after_status() {
         assert_invalid_format(
             "T 2305\t:100644 100644 97e7432a448baa9e97ec5e4f03c57b09b8e116ed... 0000000000000000000000000000000000000000... M",
+        );
+    }
+
+    #[test]
+    fn missing_ellipsis_with_ellipsis_in_path() {
+        assert_invalid_format(
+            "T 2305\t:100644 100644 97e7432a448baa9e97ec5e4f03c57b09b8e116ed 0000000000000000000000000000000000000000 M\twait... what... .txt",
+        );
+    }
+
+    #[test]
+    fn abbreviated_object_ids() {
+        assert_invalid_format("T 2305\t:100644 100644 97e7432... 0000000... M\ta.txt");
+    }
+
+    #[test]
+    fn non_hex_object_id() {
+        assert_invalid_format(
+            "T 2305\t:100644 100644 zze7432a448baa9e97ec5e4f03c57b09b8e116ed... 0000000000000000000000000000000000000000... M\ta.txt",
+        );
+    }
+
+    #[test]
+    fn mixed_object_id_lengths() {
+        assert_invalid_format(
+            "T 2305\t:100644 100644 97e7432a448baa9e97ec5e4f03c57b09b8e116ed... 0000000000000000000000000000000000000000000000000000000000000000... M\ta.txt",
         );
     }
 
