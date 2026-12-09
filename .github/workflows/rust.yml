@@ -149,8 +149,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
 
-      - name: Install wasm-bindgen-cli 0.2.121
-        run: cargo install -f wasm-bindgen-cli --version 0.2.121 --locked
+      - name: Install wasm-bindgen-cli 0.2.130
+        run: cargo install -f wasm-bindgen-cli --version 0.2.130 --locked
 
       # ubuntu-latest runners ship Chrome + chromedriver preinstalled; expose
       # chromedriver via the CHROMEDRIVER env var so wasm-bindgen-test-runner
