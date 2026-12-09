@@ -11,10 +11,14 @@
 //! Range parameters use Rust `std::ops::Range<u64>` semantics (start-inclusive, end-exclusive).
 //! See each builder's docs for the exact path / range / glob format rules.
 
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 #[cfg(not(target_family = "wasm"))]
 use std::{
     collections::HashMap,
-    io::Write,
+    fs::OpenOptions,
+    io::{Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
@@ -22,6 +26,8 @@ use bon::bon;
 #[cfg(not(target_family = "wasm"))]
 use futures::TryStreamExt;
 use futures::stream::{Stream, StreamExt};
+use reqwest::StatusCode;
+use reqwest::header::HeaderMap;
 #[cfg(not(target_family = "wasm"))]
 use reqwest::header::IF_NONE_MATCH;
 #[cfg(not(target_family = "wasm"))]
@@ -58,6 +64,17 @@ struct DownloadFileParams {
     force_download: bool,
     local_files_only: bool,
     progress: Option<Progress>,
+}
+
+/// Where a download's bytes come from, resolved once per download.
+enum DownloadSource {
+    Xet {
+        content_length: Option<u64>,
+        stream: HFByteStream,
+    },
+    Http {
+        url: String,
+    },
 }
 
 /// Internal options struct used by the streaming download helpers.
@@ -219,10 +236,9 @@ impl<T: RepoType> HFRepository<T> {
         }
     }
 
-    async fn download_file_stream_impl(
-        &self,
-        params: DownloadFileStreamParams,
-    ) -> HFResult<(Option<u64>, HFByteStream)> {
+    /// Validates the request and resolves where the file's bytes come from, opening the xet stream
+    /// for xet-backed files.
+    async fn resolve_download_source(&self, params: &DownloadFileStreamParams) -> HFResult<DownloadSource> {
         if let Some(ref range) = params.range
             && range.start >= range.end
         {
@@ -233,42 +249,40 @@ impl<T: RepoType> HFRepository<T> {
         }
 
         let revision = params.revision.as_deref().unwrap_or(constants::DEFAULT_REVISION);
-        let repo_path = self.repo_path();
-        let url = self
-            .hf_client
-            .download_url(self.repo_type.url_prefix(), &repo_path, revision, &params.filename)?;
-
-        let headers = self.hf_client.auth_headers();
+        let url =
+            self.hf_client
+                .download_url(self.repo_type.url_prefix(), &self.repo_path(), revision, &params.filename)?;
 
         let (xet_hash, file_size_hint) = self.resolve_xet_hash_and_size(revision, &params.filename).await?;
 
-        if let Some(xet_hash) = xet_hash {
-            let file_size = file_size_hint.ok_or_else(|| missing_xet_file_size_error(&params.filename, url.clone()))?;
+        let Some(xet_hash) = xet_hash else {
+            return Ok(DownloadSource::Http { url });
+        };
+        let file_size = file_size_hint.ok_or_else(|| missing_xet_file_size_error(&params.filename, url.clone()))?;
+        let content_length = params.range.as_ref().map(|r| r.end.saturating_sub(r.start)).or(Some(file_size));
+        let stream = self
+            .xet_download_stream(revision, &xet_hash, file_size, params.range.clone())
+            .await?;
+        Ok(DownloadSource::Xet {
+            content_length,
+            stream: Box::new(Box::pin(stream)),
+        })
+    }
 
-            let content_length = params.range.as_ref().map(|r| r.end.saturating_sub(r.start)).or(Some(file_size));
-
-            let stream = self
-                .xet_download_stream(revision, &xet_hash, file_size, params.range.clone())
-                .await?;
-
-            let total_bytes = content_length.unwrap_or(0);
-            params.progress.emit(DownloadEvent::Start {
-                total_files: 1,
-                total_bytes,
-            });
-            let wrapped =
-                wrap_stream_with_progress(Box::new(Box::pin(stream)), params.progress, params.filename, total_bytes);
-            #[cfg(target_family = "wasm")]
-            let wrapped = buffer_wasm_stream(wrapped);
-            return Ok((content_length, wrapped));
-        }
-
-        let range_header = params
-            .range
-            .as_ref()
-            .map(|r| format!("bytes={}-{}", r.start, r.end.saturating_sub(1)));
+    /// GETs the bytes of `url` (within `range`, when set) that come after the first `resume_from`.
+    /// Returns the response and the offset its body starts at, which is 0 when the server ignored
+    /// the `Range` header and sent everything.
+    async fn resumed_get(
+        &self,
+        url: &str,
+        headers: &HeaderMap,
+        filename: &str,
+        range: Option<&Range<u64>>,
+        resume_from: u64,
+    ) -> HFResult<(reqwest::Response, u64)> {
+        let range_header = resume_range_header(range, resume_from);
         let response = retry::retry(self.hf_client.retry_config(), || {
-            let mut req = self.hf_client.http_client().get(&url).headers(headers.clone());
+            let mut req = self.hf_client.http_client().get(url).headers(headers.clone());
             if let Some(ref range) = range_header {
                 req = req.header(reqwest::header::RANGE, range);
             }
@@ -279,36 +293,225 @@ impl<T: RepoType> HFRepository<T> {
             .hf_client
             .check_response(
                 response,
-                Some(&repo_path),
+                Some(&self.repo_path()),
                 crate::error::NotFoundContext::Entry {
-                    path: params.filename.clone(),
+                    path: filename.to_string(),
                 },
             )
             .await?;
+        if resume_from > 0 && response.status() == StatusCode::OK {
+            tracing::warn!(url, resume_from, "server ignored the Range header, downloading from the start");
+            return Ok((response, 0));
+        }
+        Ok((response, resume_from))
+    }
 
-        let content_length = extract_file_size(&response);
+    /// Downloads `url` into `dest`, resuming from the bytes already written when the body is cut
+    /// off mid-transfer, then checks the file is `expected_size` bytes long when that is known.
+    #[cfg(not(target_family = "wasm"))]
+    async fn http_download_to_file(
+        &self,
+        url: &str,
+        dest: &Path,
+        filename: &str,
+        expected_size: Option<u64>,
+        progress: &Option<Progress>,
+    ) -> HFResult<()> {
+        let headers = self.hf_client.auth_headers();
+        let file_size = expected_size.unwrap_or(0);
+        let bytes_written = AtomicU64::new(0);
+        let started = AtomicBool::new(false);
+        retry::resume_on_body_error(self.hf_client.retry_config(), &bytes_written, || async {
+            let resume_from = bytes_written.load(Ordering::Relaxed);
+            if resume_from > 0 && Some(resume_from) == expected_size {
+                return Ok(());
+            }
+            let (response, offset) = self.resumed_get(url, &headers, filename, None, resume_from).await?;
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut file = OpenOptions::new().create(true).write(true).truncate(false).open(dest)?;
+            file.set_len(offset)?;
+            file.seek(SeekFrom::Start(offset))?;
+            bytes_written.store(offset, Ordering::Relaxed);
+            stream_response_to_file_with_progress(
+                response,
+                file,
+                progress,
+                filename,
+                file_size,
+                &started,
+                &bytes_written,
+            )
+            .await
+        })
+        .await?;
+        check_downloaded_size(filename, expected_size, bytes_written.load(Ordering::Relaxed))
+    }
+
+    /// Streams the body of `response`, resuming with a ranged GET from the next unread byte when
+    /// it is cut off mid-transfer, then checks the stream was `expected_size` bytes long when that
+    /// is known.
+    fn resuming_http_stream(
+        &self,
+        url: String,
+        headers: HeaderMap,
+        filename: String,
+        range: Option<Range<u64>>,
+        response: reqwest::Response,
+        expected_size: Option<u64>,
+    ) -> HFByteStream {
+        let state = ResumingStream {
+            repo: self.clone(),
+            budget: retry::ResumeBudget::new(self.hf_client.retry_config(), 0),
+            body: body_stream(response),
+            bytes_received: 0,
+            url,
+            headers,
+            filename,
+            range,
+        };
+        Box::new(Box::pin(futures::stream::try_unfold(state, move |mut state| async move {
+            loop {
+                match state.body.next().await {
+                    Some(Ok(chunk)) => {
+                        state.bytes_received += chunk.len() as u64;
+                        return Ok(Some((chunk, state)));
+                    },
+                    Some(Err(err)) => {
+                        state.budget.wait_to_resume(err, state.bytes_received).await?;
+                        let (response, offset) = state
+                            .repo
+                            .resumed_get(
+                                &state.url,
+                                &state.headers,
+                                &state.filename,
+                                state.range.as_ref(),
+                                state.bytes_received,
+                            )
+                            .await?;
+                        if offset != state.bytes_received {
+                            return Err(HFError::MalformedResponse {
+                                what: "partial content when resuming the download stream".to_string(),
+                                url: Some(state.url),
+                            });
+                        }
+                        state.body = body_stream(response);
+                    },
+                    None => {
+                        check_downloaded_size(&state.filename, expected_size, state.bytes_received)?;
+                        return Ok(None);
+                    },
+                }
+            }
+        })))
+    }
+
+    async fn download_file_stream_impl(
+        &self,
+        params: DownloadFileStreamParams,
+    ) -> HFResult<(Option<u64>, HFByteStream)> {
+        let (content_length, stream) = match self.resolve_download_source(&params).await? {
+            DownloadSource::Xet { content_length, stream } => (content_length, stream),
+            DownloadSource::Http { url } => {
+                let headers = self.hf_client.auth_headers();
+                let (response, _) = self
+                    .resumed_get(&url, &headers, &params.filename, params.range.as_ref(), 0)
+                    .await?;
+                let content_length = extract_file_size(&response);
+                let stream = self.resuming_http_stream(
+                    url,
+                    headers,
+                    params.filename.clone(),
+                    params.range.clone(),
+                    response,
+                    content_length,
+                );
+                (content_length, stream)
+            },
+        };
+
         let total_bytes = content_length.unwrap_or(0);
-        let stream = response.bytes_stream().map(|r| r.map_err(HFError::from));
         params.progress.emit(DownloadEvent::Start {
             total_files: 1,
             total_bytes,
         });
-        let wrapped =
-            wrap_stream_with_progress(Box::new(Box::pin(stream)), params.progress, params.filename, total_bytes);
+        let wrapped = wrap_stream_with_progress(stream, params.progress, params.filename, total_bytes);
         #[cfg(target_family = "wasm")]
         let wrapped = buffer_wasm_stream(wrapped);
         Ok((content_length, wrapped))
     }
 
     async fn download_file_to_bytes_impl(&self, params: DownloadFileStreamParams) -> HFResult<bytes::Bytes> {
-        let (_, stream) = self.download_file_stream_impl(params).await?;
-        futures::pin_mut!(stream);
+        let url = match self.resolve_download_source(&params).await? {
+            DownloadSource::Xet { content_length, stream } => {
+                let total_bytes = content_length.unwrap_or(0);
+                params.progress.emit(DownloadEvent::Start {
+                    total_files: 1,
+                    total_bytes,
+                });
+                return collect_bytes(wrap_stream_with_progress(stream, params.progress, params.filename, total_bytes))
+                    .await;
+            },
+            DownloadSource::Http { url } => url,
+        };
 
-        let mut buf = bytes::BytesMut::new();
-        while let Some(chunk) = stream.next().await {
-            buf.extend_from_slice(&chunk?);
-        }
-        Ok(buf.freeze())
+        let headers = self.hf_client.auth_headers();
+        let buffer = Mutex::new(bytes::BytesMut::new());
+        let bytes_received = AtomicU64::new(0);
+        let total_bytes = AtomicU64::new(0);
+        let expected_size = Mutex::new(None);
+        let started = AtomicBool::new(false);
+        retry::resume_on_body_error(self.hf_client.retry_config(), &bytes_received, || async {
+            let resume_from = bytes_received.load(Ordering::Relaxed);
+            if resume_from > 0 && Some(resume_from) == *expected_size.lock().unwrap_or_else(PoisonError::into_inner) {
+                return Ok(());
+            }
+            let (response, offset) = self
+                .resumed_get(&url, &headers, &params.filename, params.range.as_ref(), resume_from)
+                .await?;
+            if !started.swap(true, Ordering::Relaxed) {
+                let size = extract_file_size(&response);
+                *expected_size.lock().unwrap_or_else(PoisonError::into_inner) = size;
+                let total = size.unwrap_or(0);
+                total_bytes.store(total, Ordering::Relaxed);
+                params.progress.emit(DownloadEvent::Start {
+                    total_files: 1,
+                    total_bytes: total,
+                });
+            }
+            let total = total_bytes.load(Ordering::Relaxed);
+            buffer.lock().unwrap_or_else(PoisonError::into_inner).truncate(offset as usize);
+            bytes_received.store(offset, Ordering::Relaxed);
+
+            let mut stream = response.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk?;
+                let bytes_completed = {
+                    let mut buffer = buffer.lock().unwrap_or_else(PoisonError::into_inner);
+                    buffer.extend_from_slice(&chunk);
+                    buffer.len() as u64
+                };
+                bytes_received.store(bytes_completed, Ordering::Relaxed);
+                params.progress.emit(DownloadEvent::Progress {
+                    files: vec![FileProgress {
+                        filename: params.filename.clone(),
+                        bytes_completed,
+                        total_bytes: total,
+                        status: FileStatus::InProgress,
+                    }],
+                });
+            }
+            Ok(())
+        })
+        .await?;
+        check_downloaded_size(
+            &params.filename,
+            expected_size.into_inner().unwrap_or_else(PoisonError::into_inner),
+            bytes_received.load(Ordering::Relaxed),
+        )?;
+        params.progress.emit(DownloadEvent::Complete);
+        Ok(buffer.into_inner().unwrap_or_else(PoisonError::into_inner).freeze())
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -361,35 +564,15 @@ impl<T: RepoType> HFRepository<T> {
                 .await;
         }
 
-        let response = retry::retry(self.hf_client.retry_config(), || {
-            self.hf_client.http_client().get(&url).headers(headers.clone()).send()
-        })
-        .await?;
-        let response = self
-            .hf_client
-            .check_response(
-                response,
-                Some(&repo_path),
-                crate::error::NotFoundContext::Entry {
-                    path: params.filename.clone(),
-                },
-            )
-            .await?;
-
         let local_dir = params.local_dir.as_ref().unwrap();
-        std::fs::create_dir_all(local_dir)?;
-
         let dest_path = local_dir.join(&params.filename);
-        if let Some(parent) = dest_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
 
-        stream_response_to_file_with_progress(
-            response,
+        self.http_download_to_file(
+            &url,
             &dest_path,
+            &params.filename,
+            extract_file_size(&head_response),
             &params.progress,
-            Some(&params.filename),
-            file_size,
         )
         .await?;
         params.progress.emit(DownloadEvent::Progress {
@@ -563,9 +746,10 @@ impl<T: RepoType> HFRepository<T> {
         let xet_file_size = xet_hash
             .as_ref()
             .map(|_| extract_xet_file_size(&head_response, &params.filename));
+        let http_file_size = extract_file_size(&head_response);
         let file_size = match &xet_file_size {
             Some(xet_file_size) => xet_file_size.as_ref().map_or(0, |size| *size),
-            None => extract_file_size(&head_response).unwrap_or_else(|| {
+            None => http_file_size.unwrap_or_else(|| {
                 tracing::warn!(url = %url, "missing or invalid Content-Length/X-Linked-Size header, defaulting file size to 0");
                 0
             }),
@@ -712,29 +896,8 @@ impl<T: RepoType> HFRepository<T> {
             std::fs::create_dir_all(parent)?;
         }
 
-        let dl_headers = self.hf_client.auth_headers();
-        let response = retry::retry(self.hf_client.retry_config(), || {
-            self.hf_client.http_client().get(&url).headers(dl_headers.clone()).send()
-        })
-        .await?;
-        let response = self
-            .hf_client
-            .check_response(
-                response,
-                Some(&repo_path),
-                crate::error::NotFoundContext::Entry {
-                    path: params.filename.clone(),
-                },
-            )
+        self.http_download_to_file(&url, &incomplete_path, &params.filename, http_file_size, &params.progress)
             .await?;
-        stream_response_to_file_with_progress(
-            response,
-            &incomplete_path,
-            &params.progress,
-            Some(&params.filename),
-            file_size,
-        )
-        .await?;
         params.progress.emit(DownloadEvent::Progress {
             files: vec![FileProgress {
                 filename: params.filename.clone(),
@@ -1295,20 +1458,22 @@ async fn download_concurrently<T: RepoType>(
         .await
 }
 
+/// Writes `response`'s body to `file`, keeping `bytes_written` at the file's total length so an
+/// interrupted download can resume from it.
 #[cfg(not(target_family = "wasm"))]
 async fn stream_response_to_file_with_progress(
     response: reqwest::Response,
-    dest: &Path,
+    mut file: std::fs::File,
     handler: &Option<Progress>,
-    filename: Option<&str>,
+    filename: &str,
     total_bytes: u64,
+    started: &AtomicBool,
+    bytes_written: &AtomicU64,
 ) -> HFResult<()> {
-    let mut file = std::fs::File::create(dest)?;
     let mut stream = response.bytes_stream();
-    let mut bytes_read: u64 = 0;
 
-    if let (Some(h), Some(filename)) = (handler, filename) {
-        h.emit(DownloadEvent::Progress {
+    if !started.swap(true, Ordering::Relaxed) {
+        handler.emit(DownloadEvent::Progress {
             files: vec![FileProgress {
                 filename: filename.to_string(),
                 bytes_completed: 0,
@@ -1321,21 +1486,64 @@ async fn stream_response_to_file_with_progress(
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
         file.write_all(&chunk)?;
-        bytes_read += chunk.len() as u64;
-
-        if let (Some(h), Some(filename)) = (handler, filename) {
-            h.emit(DownloadEvent::Progress {
-                files: vec![FileProgress {
-                    filename: filename.to_string(),
-                    bytes_completed: bytes_read,
-                    total_bytes,
-                    status: FileStatus::InProgress,
-                }],
-            });
-        }
+        let bytes_completed = bytes_written.fetch_add(chunk.len() as u64, Ordering::Relaxed) + chunk.len() as u64;
+        handler.emit(DownloadEvent::Progress {
+            files: vec![FileProgress {
+                filename: filename.to_string(),
+                bytes_completed,
+                total_bytes,
+                status: FileStatus::InProgress,
+            }],
+        });
     }
     file.flush()?;
     Ok(())
+}
+
+/// Fails when a download that should be `expected` bytes long ended up `actual` bytes long,
+/// mirroring `huggingface_hub`'s consistency check.
+fn check_downloaded_size(filename: &str, expected: Option<u64>, actual: u64) -> HFResult<()> {
+    match expected {
+        Some(expected) if expected != actual => Err(HFError::DownloadSizeMismatch {
+            path: filename.to_string(),
+            expected,
+            actual,
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// `Range` header for the part of `range` (or of the whole file) after its first `resume_from`
+/// bytes, mirroring `huggingface_hub`'s `_adjust_range_header`.
+fn resume_range_header(range: Option<&Range<u64>>, resume_from: u64) -> Option<String> {
+    match range {
+        Some(range) => Some(format!("bytes={}-{}", range.start + resume_from, range.end.saturating_sub(1))),
+        None if resume_from > 0 => Some(format!("bytes={resume_from}-")),
+        None => None,
+    }
+}
+
+struct ResumingStream<T: RepoType> {
+    repo: HFRepository<T>,
+    budget: retry::ResumeBudget,
+    body: HFByteStream,
+    bytes_received: u64,
+    url: String,
+    headers: HeaderMap,
+    filename: String,
+    range: Option<Range<u64>>,
+}
+
+fn body_stream(response: reqwest::Response) -> HFByteStream {
+    Box::new(Box::pin(response.bytes_stream().map(|r| r.map_err(HFError::from))))
+}
+
+async fn collect_bytes(mut stream: HFByteStream) -> HFResult<bytes::Bytes> {
+    let mut buf = bytes::BytesMut::new();
+    while let Some(chunk) = stream.next().await {
+        buf.extend_from_slice(&chunk?);
+    }
+    Ok(buf.freeze())
 }
 
 /// Decouple the inner byte stream from the JS-side `ReadableStream` reader cadence on wasm.
@@ -1416,14 +1624,18 @@ pub(crate) fn wrap_stream_with_progress(
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
-    use std::sync::Arc;
+    use std::ops::Range;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
+    use super::collect_bytes;
     use crate::cache::storage as cache;
+    use crate::progress::{DownloadEvent, FileStatus, Progress, ProgressEvent, ProgressHandler};
     use crate::test_support::mock_hub;
-    use crate::{HFClientBuilder, HFError};
+    use crate::{HFClientBuilder, HFError, HFResult};
 
     const TEST_COMMIT: &str = "0123456789012345678901234567890123456789";
     const OLD_COMMIT: &str = "1111111111111111111111111111111111111111";
@@ -1675,15 +1887,12 @@ mod tests {
                     if is_get {
                         get_count.fetch_add(1, Ordering::Relaxed);
                     }
-                    let body = if is_get {
-                        b"downloaded".as_slice()
-                    } else {
-                        b"".as_slice()
-                    };
+                    let mut response = response_bytes(b"downloaded");
                     if is_get {
                         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    } else {
+                        response.truncate(response.len() - b"downloaded".len());
                     }
-                    let response = response_bytes(body);
                     let _ = socket.write_all(&response).await;
                 });
             }
@@ -2067,6 +2276,411 @@ mod tests {
             matches!(result, Err(HFError::EntryNotFound { repo_id, path, .. }) if repo_id == "owner/repo" && path == "missing.bin")
         );
     }
+
+    const FLAKY_BODY: &[u8] = b"0123456789abcdefghij";
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum FlakyReply {
+        Full,
+        /// Cut the connection after 5 body bytes.
+        Cut,
+        /// Cut the connection right after the headers.
+        CutBeforeBody,
+        /// Send the whole file with a 200, ignoring any `Range`.
+        IgnoreRange,
+        /// Send a complete response holding only the first 10 bytes of the file.
+        Short,
+    }
+
+    fn cut_first(get: usize) -> FlakyReply {
+        if get == 0 { FlakyReply::Cut } else { FlakyReply::Full }
+    }
+
+    /// Serves `FLAKY_BODY`, answering the n-th (0-based) GET as `reply(n)` says.
+    /// Returns the endpoint and each GET's `Range` header.
+    async fn start_flaky_file_server(reply: fn(usize) -> FlakyReply) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let get_ranges = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&get_ranges);
+        tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut socket = BufReader::new(socket);
+                let mut request_line = String::new();
+                if socket.read_line(&mut request_line).await.is_err() {
+                    continue;
+                }
+                let mut range = None;
+                loop {
+                    let mut header = String::new();
+                    match socket.read_line(&mut header).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) if header == "\r\n" => break,
+                        Ok(_) => {},
+                    }
+                    if let Some(value) = header.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                        range = Some(value.trim().to_string());
+                    }
+                }
+                let len = FLAKY_BODY.len();
+                if request_line.starts_with("HEAD ") {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nETag: \"etag\"\r\nX-Repo-Commit: {TEST_COMMIT}\r\n\
+                         Content-Length: {len}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.get_mut().write_all(head.as_bytes()).await;
+                    continue;
+                }
+
+                let reply = {
+                    let mut ranges = recorded.lock().unwrap();
+                    ranges.push(range.clone());
+                    reply(ranges.len() - 1)
+                };
+                let range = range.filter(|_| reply != FlakyReply::IgnoreRange);
+                let (status, extra, slice) = match range.as_deref().and_then(|range| range.split_once('-')) {
+                    Some((start, end)) => {
+                        let start: usize = start.parse().unwrap();
+                        let end: usize = if end.is_empty() { len - 1 } else { end.parse().unwrap() };
+                        (
+                            "206 Partial Content",
+                            format!("Content-Range: bytes {start}-{end}/{len}\r\n"),
+                            &FLAKY_BODY[start..=end],
+                        )
+                    },
+                    None if reply == FlakyReply::Short => ("200 OK", String::new(), &FLAKY_BODY[..10]),
+                    None => ("200 OK", String::new(), FLAKY_BODY),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nETag: \"etag\"\r\n{extra}X-Repo-Commit: {TEST_COMMIT}\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    slice.len()
+                );
+                let sent = match reply {
+                    FlakyReply::Cut => &slice[..5.min(slice.len())],
+                    FlakyReply::CutBeforeBody => &[][..],
+                    FlakyReply::Full | FlakyReply::IgnoreRange | FlakyReply::Short => slice,
+                };
+                let socket = socket.get_mut();
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(sent).await;
+                let _ = socket.flush().await;
+            }
+        });
+        (endpoint, get_ranges)
+    }
+
+    fn flaky_client_with_attempts(endpoint: &str, max_attempts: usize) -> crate::HFClient {
+        HFClientBuilder::new()
+            .endpoint(endpoint)
+            .retry_max_attempts(max_attempts)
+            .retry_base_delay(std::time::Duration::from_millis(1))
+            .build()
+            .unwrap()
+    }
+
+    fn flaky_client(endpoint: &str) -> crate::HFClient {
+        flaky_client_with_attempts(endpoint, 3)
+    }
+
+    fn assert_ranges(get_ranges: &Mutex<Vec<Option<String>>>, expected: &[Option<&str>]) {
+        let ranges = get_ranges.lock().unwrap();
+        let ranges: Vec<Option<&str>> = ranges.iter().map(Option::as_deref).collect();
+        assert_eq!(ranges, expected);
+    }
+
+    /// Downloads `model.bin` through `download_file_stream` when `stream`, otherwise through
+    /// `download_file_to_bytes`.
+    async fn download_model_bytes(
+        client: &crate::HFClient,
+        stream: bool,
+        range: Option<Range<u64>>,
+        progress: Option<Progress>,
+    ) -> HFResult<bytes::Bytes> {
+        let repo = client.model("owner", "repo");
+        if stream {
+            let (_, stream) = repo
+                .download_file_stream()
+                .filename("model.bin")
+                .maybe_range(range)
+                .maybe_progress(progress)
+                .send()
+                .await?;
+            collect_bytes(stream).await
+        } else {
+            repo.download_file_to_bytes()
+                .filename("model.bin")
+                .maybe_range(range)
+                .maybe_progress(progress)
+                .send()
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn in_memory_downloads_resume_after_mid_body_drop() {
+        for stream in [false, true] {
+            let (endpoint, get_ranges) = start_flaky_file_server(cut_first).await;
+
+            let bytes = download_model_bytes(&flaky_client(&endpoint), stream, None, None)
+                .await
+                .unwrap_or_else(|err| panic!("stream={stream}: download should resume: {err:?}"));
+
+            assert_eq!(bytes.as_ref(), FLAKY_BODY, "stream={stream}");
+            assert_ranges(&get_ranges, &[None, Some("5-")]);
+        }
+    }
+
+    #[tokio::test]
+    async fn ranged_in_memory_downloads_resume_within_the_range() {
+        for stream in [false, true] {
+            let (endpoint, get_ranges) = start_flaky_file_server(cut_first).await;
+
+            let bytes = download_model_bytes(&flaky_client(&endpoint), stream, Some(2..18), None)
+                .await
+                .unwrap_or_else(|err| panic!("stream={stream}: download should resume: {err:?}"));
+
+            assert_eq!(bytes.as_ref(), &FLAKY_BODY[2..18], "stream={stream}");
+            assert_ranges(&get_ranges, &[Some("2-17"), Some("7-17")]);
+        }
+    }
+
+    /// Downloads `model.bin` into a fresh cache (`to_cache`) or local dir, returning the temp dir
+    /// holding both so it outlives the result.
+    async fn download_model_file(
+        endpoint: &str,
+        to_cache: bool,
+        progress: Option<Progress>,
+    ) -> (tempfile::TempDir, HFResult<PathBuf>) {
+        let dir = tempfile::tempdir().unwrap();
+        let client = HFClientBuilder::new()
+            .endpoint(endpoint)
+            .cache_dir(dir.path().join("cache"))
+            .retry_max_attempts(3)
+            .retry_base_delay(std::time::Duration::from_millis(1))
+            .build()
+            .unwrap();
+        let result = client
+            .model("owner", "repo")
+            .download_file()
+            .filename("model.bin")
+            .maybe_local_dir((!to_cache).then(|| dir.path().join("local")))
+            .maybe_progress(progress)
+            .send()
+            .await;
+        (dir, result)
+    }
+
+    #[tokio::test]
+    async fn file_downloads_resume_after_mid_body_drop() {
+        for to_cache in [false, true] {
+            let (endpoint, get_ranges) = start_flaky_file_server(cut_first).await;
+
+            let (_dir, result) = download_model_file(&endpoint, to_cache, None).await;
+
+            let path = result.unwrap_or_else(|err| panic!("to_cache={to_cache}: download should resume: {err:?}"));
+            assert_eq!(std::fs::read(path).unwrap(), FLAKY_BODY, "to_cache={to_cache}");
+            assert_ranges(&get_ranges, &[None, Some("5-")]);
+        }
+    }
+
+    fn cut_then_ignore_range(get: usize) -> FlakyReply {
+        if get == 0 {
+            FlakyReply::Cut
+        } else {
+            FlakyReply::IgnoreRange
+        }
+    }
+
+    #[tokio::test]
+    async fn download_to_local_dir_starts_over_when_range_is_ignored() {
+        let (endpoint, get_ranges) = start_flaky_file_server(cut_then_ignore_range).await;
+
+        let (_dir, result) = download_model_file(&endpoint, false, None).await;
+
+        assert_eq!(std::fs::read(result.expect("download starts over after the drop")).unwrap(), FLAKY_BODY);
+        assert_ranges(&get_ranges, &[None, Some("5-")]);
+    }
+
+    #[tokio::test]
+    async fn download_to_bytes_starts_over_when_range_is_ignored() {
+        let (endpoint, get_ranges) = start_flaky_file_server(cut_then_ignore_range).await;
+
+        let bytes = flaky_client(&endpoint)
+            .model("owner", "repo")
+            .download_file_to_bytes()
+            .filename("model.bin")
+            .send()
+            .await
+            .expect("download starts over after the drop");
+
+        assert_eq!(bytes.as_ref(), FLAKY_BODY);
+        assert_ranges(&get_ranges, &[None, Some("5-")]);
+    }
+
+    #[tokio::test]
+    async fn download_stream_fails_when_range_is_ignored() {
+        let (endpoint, get_ranges) = start_flaky_file_server(cut_then_ignore_range).await;
+
+        let result = download_model_bytes(&flaky_client(&endpoint), true, None, None).await;
+
+        assert!(
+            matches!(result, Err(HFError::MalformedResponse { .. })),
+            "bytes already yielded cannot be taken back, got {result:?}"
+        );
+        assert_ranges(&get_ranges, &[None, Some("5-")]);
+    }
+
+    #[tokio::test]
+    async fn received_bytes_reset_the_resume_budget() {
+        for stream in [false, true] {
+            let (endpoint, get_ranges) = start_flaky_file_server(|_| FlakyReply::Cut).await;
+
+            let bytes = download_model_bytes(&flaky_client_with_attempts(&endpoint, 1), stream, None, None)
+                .await
+                .unwrap_or_else(|err| panic!("stream={stream}: every cut made progress: {err:?}"));
+
+            assert_eq!(bytes.as_ref(), FLAKY_BODY, "stream={stream}");
+            assert_ranges(&get_ranges, &[None, Some("5-"), Some("10-"), Some("15-")]);
+        }
+    }
+
+    #[tokio::test]
+    async fn resumes_without_progress_are_bounded_by_retry_attempts() {
+        for stream in [false, true] {
+            let (endpoint, get_ranges) = start_flaky_file_server(|_| FlakyReply::CutBeforeBody).await;
+
+            let result = download_model_bytes(&flaky_client(&endpoint), stream, None, None).await;
+
+            assert!(
+                matches!(&result, Err(HFError::Request { source, .. }) if source.is_body() || source.is_decode()),
+                "stream={stream}: expected the last GET's cut-off body error, got {result:?}"
+            );
+            assert_eq!(get_ranges.lock().unwrap().len(), 4, "stream={stream}: the first GET plus 3 resumes");
+        }
+    }
+
+    #[tokio::test]
+    async fn file_downloads_reject_size_mismatch() {
+        for to_cache in [false, true] {
+            let (endpoint, _) = start_flaky_file_server(|_| FlakyReply::Short).await;
+
+            let (dir, result) = download_model_file(&endpoint, to_cache, None).await;
+
+            assert!(
+                matches!(
+                    &result,
+                    Err(HFError::DownloadSizeMismatch {
+                        expected: 20,
+                        actual: 10,
+                        ..
+                    })
+                ),
+                "to_cache={to_cache}: got {result:?}"
+            );
+            if to_cache {
+                let blobs = dir.path().join("cache").join("models--owner--repo").join("blobs");
+                let committed: Vec<_> = std::fs::read_dir(&blobs)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .filter(|name| !name.to_string_lossy().ends_with(".incomplete"))
+                    .collect();
+                assert!(committed.is_empty(), "short download must not become a blob: {committed:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn local_write_failure_is_not_resumed() {
+        let (endpoint, get_ranges) = start_flaky_file_server(|_| FlakyReply::Full).await;
+        let dir = tempfile::tempdir().unwrap();
+        let not_a_dir = dir.path().join("file");
+        std::fs::write(&not_a_dir, b"").unwrap();
+
+        let result = flaky_client(&endpoint)
+            .model("owner", "repo")
+            .download_file()
+            .filename("model.bin")
+            .local_dir(not_a_dir)
+            .send()
+            .await;
+
+        assert!(matches!(result, Err(HFError::Io(_))), "got {result:?}");
+        assert_eq!(get_ranges.lock().unwrap().len(), 1);
+    }
+
+    #[derive(Default)]
+    struct RecordingProgress(Mutex<Vec<ProgressEvent>>);
+
+    impl ProgressHandler for RecordingProgress {
+        fn on_progress(&self, event: &ProgressEvent) {
+            self.0.lock().unwrap().push(event.clone());
+        }
+    }
+
+    impl RecordingProgress {
+        fn count(&self, pred: impl Fn(&DownloadEvent) -> bool) -> usize {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| matches!(event, ProgressEvent::Download(event) if pred(event)))
+                .count()
+        }
+
+        fn bytes_completed(&self) -> Vec<u64> {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|event| match event {
+                    ProgressEvent::Download(DownloadEvent::Progress { files }) => files
+                        .iter()
+                        .find(|f| f.status == FileStatus::InProgress)
+                        .map(|f| f.bytes_completed),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn assert_progress_resumes(&self) {
+            let reported = self.bytes_completed();
+            assert!(reported.windows(2).all(|w| w[0] < w[1]), "progress went backwards: {reported:?}");
+            assert_eq!(reported.first(), Some(&5), "the cut attempt reported its bytes: {reported:?}");
+            assert_eq!(reported.last(), Some(&(FLAKY_BODY.len() as u64)));
+        }
+    }
+
+    fn is_file_started(event: &DownloadEvent) -> bool {
+        matches!(event, DownloadEvent::Progress { files } if files.iter().any(|f| f.status == FileStatus::Started))
+    }
+
+    #[tokio::test]
+    async fn resumed_downloads_report_progress_once() {
+        for stream in [false, true] {
+            let (endpoint, _) = start_flaky_file_server(cut_first).await;
+            let progress = Arc::new(RecordingProgress::default());
+            download_model_bytes(&flaky_client(&endpoint), stream, None, Some(Arc::clone(&progress).into()))
+                .await
+                .unwrap_or_else(|err| panic!("stream={stream}: download should resume: {err:?}"));
+
+            assert_eq!(progress.count(|event| matches!(event, DownloadEvent::Start { .. })), 1);
+            assert_eq!(progress.count(|event| matches!(event, DownloadEvent::Complete)), 1);
+            progress.assert_progress_resumes();
+        }
+
+        let (endpoint, _) = start_flaky_file_server(cut_first).await;
+        let progress = Arc::new(RecordingProgress::default());
+        let (_dir, result) = download_model_file(&endpoint, false, Some(Arc::clone(&progress).into())).await;
+        result.expect("download resumes after the drop");
+
+        assert_eq!(progress.count(|event| matches!(event, DownloadEvent::Start { .. })), 1);
+        assert_eq!(progress.count(is_file_started), 1);
+        progress.assert_progress_resumes();
+    }
 }
 
 #[bon]
@@ -2155,6 +2769,7 @@ impl<T: RepoType> HFRepository<T> {
     /// when the server provides a `Content-Length` header.
     ///
     /// When `range` is set, only the specified byte range is fetched.
+    /// When the connection drops mid-transfer, the stream resumes from the next unread byte.
     ///
     /// # Parameters
     ///
