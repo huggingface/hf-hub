@@ -730,16 +730,14 @@ async fn prepare_sample(source: &AddSource) -> HFResult<(u64, Vec<u8>)> {
             Ok((s.size(), sample))
         },
         AddSource::File(path) => {
-            let path = path.clone();
-            tokio::task::spawn_blocking(move || -> HFResult<(u64, Vec<u8>)> {
-                let file = std::fs::File::open(&path)?;
+            blocking_file_io(path, "preupload sample", |path| {
+                let file = std::fs::File::open(path)?;
                 let size = file.metadata()?.len();
                 let mut sample = Vec::with_capacity(PREUPLOAD_SAMPLE_SIZE);
                 file.take(PREUPLOAD_SAMPLE_SIZE as u64).read_to_end(&mut sample)?;
                 Ok((size, sample))
             })
             .await
-            .map_err(|e| HFError::Other(format!("preupload sample task failed: {e}")))?
         },
     }
 }
@@ -819,6 +817,7 @@ mod tests {
             |err: super::HFError| matches!(&err, super::HFError::LocalIo { path, .. } if path == &missing);
         assert!(names_missing(super::read_source_bytes(&source).await.unwrap_err()));
         assert!(names_missing(super::prepare_source(&source).await.unwrap_err()));
+        assert!(names_missing(super::prepare_sample(&source).await.unwrap_err()));
         assert!(names_missing(super::git_blob_sha1(&source, 0).await.unwrap_err()));
     }
 
