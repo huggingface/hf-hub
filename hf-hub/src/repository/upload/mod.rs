@@ -561,7 +561,9 @@ struct LfsBatchResponse {
 async fn read_source_bytes(source: &AddSource) -> HFResult<bytes::Bytes> {
     Ok(match source {
         #[cfg(not(target_family = "wasm"))]
-        AddSource::File(path) => bytes::Bytes::from(tokio::fs::read(path).await?),
+        AddSource::File(path) => {
+            bytes::Bytes::from(blocking_file_io(path, "file read", |path| std::fs::read(path)).await?)
+        },
         AddSource::Bytes(bytes) => bytes.clone(),
         AddSource::Stream(s) => {
             let mut stream = s.open();
@@ -576,6 +578,22 @@ async fn read_source_bytes(source: &AddSource) -> HFResult<bytes::Bytes> {
 
 /// Content of the repository-root `.gitignore` among `operations`, which the Hub applies to the
 /// preupload's `shouldIgnore` checks in place of the hosted one.
+/// Runs blocking file I/O on `path` off the async runtime; its I/O errors name the path.
+#[cfg(not(target_family = "wasm"))]
+async fn blocking_file_io<T: Send + 'static>(
+    path: &std::path::Path,
+    task: &str,
+    io: impl FnOnce(&std::path::Path) -> std::io::Result<T> + Send + 'static,
+) -> HFResult<T> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let result = io(&path);
+        result.map_err(|source| HFError::LocalIo { path, source })
+    })
+    .await
+    .map_err(|e| HFError::Other(format!("{task} task failed: {e}")))?
+}
+
 async fn uploaded_gitignore<'a>(
     mut operations: impl Iterator<Item = (&'a str, &'a AddSource)>,
 ) -> HFResult<Option<String>> {
@@ -593,7 +611,11 @@ async fn uploaded_gitignore<'a>(
 #[cfg(not(target_family = "wasm"))]
 async fn local_gitignore(folder_path: &std::path::Path) -> HFResult<Option<String>> {
     let path = folder_path.join(".gitignore");
-    if !tokio::fs::metadata(&path).await.is_ok_and(|metadata| metadata.is_file()) {
+    let is_file = blocking_file_io(&path, ".gitignore check", |path| {
+        Ok(std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file()))
+    })
+    .await?;
+    if !is_file {
         return Ok(None);
     }
     uploaded_gitignore(std::iter::once((".gitignore", &AddSource::file(path)))).await
@@ -658,9 +680,8 @@ async fn prepare_source(source: &AddSource) -> HFResult<(u64, Vec<u8>, String)> 
         },
         #[cfg(not(target_family = "wasm"))]
         AddSource::File(path) => {
-            let path = path.clone();
-            tokio::task::spawn_blocking(move || -> HFResult<(u64, Vec<u8>, String)> {
-                let mut file = std::fs::File::open(&path)?;
+            blocking_file_io(path, "prepare_source", |path| {
+                let mut file = std::fs::File::open(path)?;
                 let size = file.metadata()?.len();
                 let mut hasher = Sha256::new();
                 let mut sample: Vec<u8> = Vec::with_capacity(PREUPLOAD_SAMPLE_SIZE);
@@ -679,7 +700,6 @@ async fn prepare_source(source: &AddSource) -> HFResult<(u64, Vec<u8>, String)> 
                 Ok((size, sample, hex_encode(&hasher.finalize())))
             })
             .await
-            .map_err(|e| HFError::Other(format!("prepare_source task failed: {e}")))?
         },
     }
 }
@@ -698,9 +718,8 @@ async fn git_blob_sha1(source: &AddSource, size: u64) -> HFResult<String> {
             }
         },
         AddSource::File(path) => {
-            let path = path.clone();
-            hasher = tokio::task::spawn_blocking(move || -> HFResult<Sha1> {
-                let mut file = std::fs::File::open(&path)?;
+            hasher = blocking_file_io(path, "git blob hash", move |path| {
+                let mut file = std::fs::File::open(path)?;
                 let mut buf = vec![0u8; 64 * 1024];
                 loop {
                     let n = file.read(&mut buf)?;
@@ -711,8 +730,7 @@ async fn git_blob_sha1(source: &AddSource, size: u64) -> HFResult<String> {
                 }
                 Ok(hasher)
             })
-            .await
-            .map_err(|e| HFError::Other(format!("git blob hash task failed: {e}")))??;
+            .await?;
         },
     }
     Ok(hex_encode(&hasher.finalize()))
@@ -750,6 +768,18 @@ mod tests {
             let source = super::AddSource::bytes(content);
             assert_eq!(super::git_blob_sha1(&source, content.len() as u64).await.unwrap(), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn missing_file_errors_name_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.txt");
+        let source = super::AddSource::file(missing.clone());
+        let names_missing =
+            |err: super::HFError| matches!(&err, super::HFError::LocalIo { path, .. } if path == &missing);
+        assert!(names_missing(super::read_source_bytes(&source).await.unwrap_err()));
+        assert!(names_missing(super::prepare_source(&source).await.unwrap_err()));
+        assert!(names_missing(super::git_blob_sha1(&source, 0).await.unwrap_err()));
     }
 
     #[tokio::test]
@@ -906,8 +936,9 @@ impl<T: RepoType> HFRepository<T> {
     /// made (and no pull request opened) and the returned [`CommitInfo`] describes the revision's current head.
     ///
     /// Deletes requested through `delete_patterns` are committed with the final batch (or alone, when
-    /// nothing else changed), never with an earlier one, and skip every path uploaded by this call and
-    /// the root `.gitattributes`. If the upload fails before its final commit, nothing is deleted.
+    /// nothing else changed), never with an earlier one; a long delete list is split over several final
+    /// commits. They skip every path uploaded by this call and the root `.gitattributes`. If the upload
+    /// fails before its final commit, nothing is deleted.
     /// **Breaking change:** `delete_patterns` used to be matched against repo-root paths and deleted in
     /// the first commit; they now follow `huggingface_hub` and only match files under `path_in_repo`.
     ///
@@ -954,8 +985,8 @@ impl<T: RepoType> HFRepository<T> {
     ///   `path_in_repo`). When set, only files matching at least one pattern are uploaded.
     /// - `ignore_patterns`: globs of local files to skip. Matched against the same `folder_path`-relative paths as
     ///   `allow_patterns`.
-    /// - `delete_patterns`: globs of *remote* files to delete in the final commit. Only files under `path_in_repo` are
-    ///   candidates, and each is matched by its path relative to `path_in_repo` — e.g., with `path_in_repo =
+    /// - `delete_patterns`: globs of *remote* files to delete in the final commit(s). Only files under `path_in_repo`
+    ///   are candidates, and each is matched by its path relative to `path_in_repo` — e.g., with `path_in_repo =
     ///   "checkpoints"`, `*.bin` removes every remote `.bin` file under `checkpoints/`.
     /// - `progress`: optional progress handler.
     #[cfg(not(target_family = "wasm"))]
@@ -990,7 +1021,7 @@ impl<T: RepoType> HFRepository<T> {
         /// Globs of local files to skip. Matched against the same `folder_path`-relative paths as
         /// `allow_patterns`.
         ignore_patterns: Option<Vec<String>>,
-        /// Globs of *remote* files to delete in the final commit. Only files under `path_in_repo` are
+        /// Globs of *remote* files to delete in the final commit(s). Only files under `path_in_repo` are
         /// candidates, and each is matched by its path relative to `path_in_repo`.
         delete_patterns: Option<Vec<String>>,
         /// Progress handler.
