@@ -25,10 +25,8 @@ fn api() -> Option<HFClient> {
                 .expect("Failed to create HFClient"),
         )
     } else {
-        if std::env::var(HF_TOKEN).is_err() {
-            return None;
-        }
-        Some(HFClientBuilder::new().build().expect("Failed to create HFClient"))
+        let token = local_token()?;
+        Some(HFClientBuilder::new().token(token).build().expect("Failed to create HFClient"))
     }
 }
 
@@ -42,10 +40,11 @@ fn api_with_cache(cache_dir: &Path) -> HFClient {
             .build()
             .expect("Failed to create HFClient")
     } else {
-        HFClientBuilder::new()
-            .cache_dir(cache_dir)
-            .build()
-            .expect("Failed to create HFClient")
+        let mut builder = HFClientBuilder::new().cache_dir(cache_dir);
+        if let Some(token) = local_token() {
+            builder = builder.token(token);
+        }
+        builder.build().expect("Failed to create HFClient")
     }
 }
 
