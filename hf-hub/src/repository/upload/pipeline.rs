@@ -21,6 +21,7 @@ use futures::stream::BoxStream;
 use futures::{FutureExt, SinkExt, StreamExt, TryStreamExt};
 use globset::GlobSet;
 use serde::Deserialize;
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use xet::xet_session::XetFileInfo;
 
@@ -45,9 +46,11 @@ const DEFAULT_PULL_REQUEST_DESCRIPTION: &str =
     "Pull Request opened with the [hf-hub Rust library](https://docs.rs/hf-hub)";
 /// Folders no upload may write into, like `huggingface_hub`'s `FORBIDDEN_FOLDERS`.
 const FORBIDDEN_FOLDERS: [&str; 2] = [".git", ".cache"];
-/// Commit retries back off like `huggingface_hub`'s `http_backoff`: waits start near 1s and are
-/// capped at 8s. A replayed commit whose first attempt landed after all makes an empty duplicate
-/// commit, which `huggingface_hub` also accepts.
+/// Commit retries back off like `huggingface_hub`'s `http_backoff`: the pre-jitter wait starts at 1s,
+/// doubles up to an 8s cap, and jitter scales each wait by a random factor in `[0, 1)`. A replayed
+/// commit whose first attempt landed after all makes an empty duplicate commit; if it carries
+/// `parent_commit`, the Hub rejects it with 412 and the upload fails although its first commit
+/// landed. `huggingface_hub` behaves the same in both cases.
 const COMMIT_RETRY_BASE_DELAY: Duration = Duration::from_millis(500);
 const COMMIT_RETRY_MAX_DELAY: Duration = Duration::from_secs(8);
 /// Files of a preupload chunk read at once, for its preupload sample or its git blob sha1.
@@ -456,6 +459,8 @@ struct PipelineContext<'a> {
     opened_pr: OnceLock<u64>,
     max_commit_interval: Duration,
     committing_emitted: AtomicBool,
+    /// Cancelled when the coordinator fails: the committer finishes any commit already sent, then stops.
+    stop_committer: CancellationToken,
 }
 
 impl<T: RepoType> HFRepository<T> {
@@ -511,6 +516,7 @@ impl<T: RepoType> HFRepository<T> {
             opened_pr: OnceLock::new(),
             max_commit_interval,
             committing_emitted: AtomicBool::new(false),
+            stop_committer: CancellationToken::new(),
         };
 
         // While the committer finishes one batch, one more queued batch and the one being sent keep uploading
@@ -527,11 +533,16 @@ impl<T: RepoType> HFRepository<T> {
             params.commit_description.as_deref(),
             &params.progress,
         ));
-        // Either side failing stops the other right away, like `huggingface_hub`: queued and in-flight
-        // batches are dropped and their xet uploads aborted.
+        // A failing committer drops the coordinator right away. A failing coordinator stops the committer
+        // without cutting off a commit request already sent, so its outcome is known: queued batches are
+        // dropped and their xet uploads aborted.
         let result = match futures::future::select(coordinator, committer).await {
             futures::future::Either::Left((Ok(()), committer)) => committer.await,
-            futures::future::Either::Left((Err(err), _)) => Err(err),
+            futures::future::Either::Left((Err(err), committer)) => {
+                context.stop_committer.cancel();
+                let _ = committer.await;
+                Err(err)
+            },
             // The committer can only finish first by failing: otherwise it waits for the coordinator's job sender.
             futures::future::Either::Right((result, _)) => result,
         };
@@ -625,14 +636,9 @@ impl<T: RepoType> HFRepository<T> {
                 }
             }
             // Learning about EOF now lets the batch about to flush be marked as the last one.
-            // A stream error found here is returned only after the full batch is queued.
-            let mut deferred_error = None;
             if target_reached && chunk.len() < PREUPLOAD_BATCH_SIZE {
                 match operations.next().now_or_never() {
-                    Some(Some(operation)) => match accept_operation(operation, &mut pending_deletes) {
-                        Ok(operation) => chunk.push(operation),
-                        Err(err) => deferred_error = Some(err),
-                    },
+                    Some(Some(operation)) => chunk.push(accept_operation(operation, &mut pending_deletes)?),
                     Some(None) => stream_done = true,
                     None => {},
                 }
@@ -648,9 +654,6 @@ impl<T: RepoType> HFRepository<T> {
                     }
                     send_job(&mut job_sender, job).await?;
                 }
-            }
-            if let Some(err) = deferred_error {
-                return Err(err);
             }
             if stream_done {
                 let mut job = if !batch.adds.is_empty() {
@@ -827,8 +830,20 @@ impl<T: RepoType> HFRepository<T> {
         commit_description: Option<&str>,
         progress: &Option<Progress>,
     ) -> HFResult<CommitInfo> {
+        let stop = &context.stop_committer;
         let mut last_info: Option<CommitInfo> = None;
+        let stopped = |state: &CommitState, last_info: &Option<CommitInfo>| {
+            tracing::warn!(
+                commits_landed = state.committed,
+                last_commit_oid = last_info.as_ref().and_then(|info| info.commit_oid.as_deref()),
+                "upload failed; stopped committing, queued batches were dropped"
+            );
+            HFError::Other("upload stopped".to_string())
+        };
         while let Some(job) = job_receiver.next().await {
+            if stop.is_cancelled() {
+                return Err(stopped(&state, &last_info));
+            }
             let CommitJob {
                 mut regular_adds,
                 lfs,
@@ -844,11 +859,12 @@ impl<T: RepoType> HFRepository<T> {
                 progress_id: id,
             }) = lfs
             {
+                let Some(uploaded) = stop.run_until_cancelled(upload).await else {
+                    return Err(stopped(&state, &last_info));
+                };
                 let resolved = resolve_lfs_uploads(
                     files,
-                    upload
-                        .await
-                        .map_err(|e| HFError::Other(format!("xet upload task failed: {e}")))??,
+                    uploaded.map_err(|e| HFError::Other(format!("xet upload task failed: {e}")))??,
                 )?;
                 report_skipped(progress, resolved.unchanged, 0);
                 regular_adds.extend(resolved.adds);
@@ -870,6 +886,9 @@ impl<T: RepoType> HFRepository<T> {
                 }
                 if operations.is_empty() {
                     continue;
+                }
+                if stop.is_cancelled() {
+                    return Err(stopped(&state, &last_info));
                 }
                 if context.create_pr && state.pr_num.is_none() {
                     // Opened explicitly (and lazily, so an upload with nothing to commit opens none) rather
@@ -1094,10 +1113,6 @@ async fn send_job(job_sender: &mut mpsc::Sender<CommitJob>, job: CommitJob) -> H
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
-    use xet::xet_session::XetFileInfo;
-
     use super::*;
 
     #[test]
@@ -1308,6 +1323,8 @@ mod tests {
         preupload_bodies: Arc<Mutex<Vec<serde_json::Value>>>,
         /// How long the commit endpoint waits before answering.
         commit_delay: Duration,
+        /// Number of commit requests received so far, counted before `commit_delay`.
+        commit_requests_received: Arc<AtomicUsize>,
     }
 
     impl Default for HubConfig {
@@ -1326,6 +1343,7 @@ mod tests {
                 xet_token_peak: Arc::default(),
                 drop_from_preupload: Vec::new(),
                 commit_delay: Duration::ZERO,
+                commit_requests_received: Arc::default(),
             }
         }
     }
@@ -1433,6 +1451,7 @@ mod tests {
         let mut request_line = head.lines().next().unwrap_or_default().to_string();
         let is_commit = request_line.contains("/commit/");
         if is_commit {
+            config.commit_requests_received.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(config.commit_delay).await;
             recorded_bodies
                 .lock()
@@ -1911,24 +1930,56 @@ mod tests {
     const SMALLEST_COMMIT_SIZE_INDEX: usize = 0;
 
     #[tokio::test]
-    async fn stream_error_aborts_queued_and_in_flight_commits() {
+    async fn stream_error_drops_batch_not_yet_sent() {
         let hub = HubConfig {
             commit_delay: Duration::from_secs(30),
             ..HubConfig::default()
         };
         let (sender, upload, requests, _) =
             start_tuned_upload(Duration::from_secs(3600), SMALLEST_COMMIT_SIZE_INDEX, hub, upload_params()).await;
-        // One file past the target so a full batch is handed to the committer before the stream error is read.
+        // One file past the target, so the stream error is read while the full batch is still being prepared.
         for index in 0..=COMMIT_SIZE_SCALE[0] {
             sender.unbounded_send(add_op(index)).unwrap();
         }
         sender.unbounded_send(Err(HFError::Other("stream broke".to_string()))).unwrap();
         let result = tokio::time::timeout(Duration::from_secs(5), upload)
             .await
-            .expect("upload waited for the queued commit instead of aborting")
+            .expect("upload waited for a commit instead of failing")
             .unwrap();
         assert!(matches!(&result, Err(HFError::Other(message)) if message == "stream broke"), "got {result:?}");
         assert_eq!(commit_count(&requests), 0);
+    }
+
+    #[tokio::test]
+    async fn stream_error_lets_in_flight_commit_land_and_drops_queued_batch() {
+        let commit_requests = Arc::new(AtomicUsize::new(0));
+        let hub = HubConfig {
+            commit_delay: Duration::from_millis(500),
+            commit_requests_received: commit_requests.clone(),
+            ..HubConfig::default()
+        };
+        let (sender, upload, requests, _) =
+            start_tuned_upload(Duration::from_secs(3600), SMALLEST_COMMIT_SIZE_INDEX, hub, upload_params()).await;
+        let batch_size = COMMIT_SIZE_SCALE[0];
+        for index in 0..batch_size {
+            sender.unbounded_send(add_op(index)).unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while commit_requests.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("first commit was never sent");
+        for index in batch_size..2 * batch_size {
+            sender.unbounded_send(add_op(index)).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        sender.unbounded_send(Err(HFError::Other("stream broke".to_string()))).unwrap();
+        let result = upload.await.unwrap();
+        assert!(matches!(&result, Err(HFError::Other(message)) if message == "stream broke"), "got {result:?}");
+        assert_eq!(commit_files(&requests), vec![batch_size]);
+        assert_eq!(commit_requests.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

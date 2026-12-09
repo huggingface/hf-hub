@@ -16,7 +16,11 @@
 //! Feature-gated tests: enable with --features, e.g.:
 //!   HF_TOKEN=hf_xxx cargo test -p hf-hub --all-features --test integration_test
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use futures::StreamExt;
+use hf_hub::progress::{Progress, ProgressEvent, ProgressHandler, UploadEvent};
 use hf_hub::repository::*;
 use hf_hub::{HFClient, HFClientBuilder, HFRepository, RepoTypeDataset, RepoTypeModel, RepoTypeSpace};
 use integration_tests::test_utils::*;
@@ -1125,9 +1129,36 @@ async fn upload_folder_with_lfs_files_across_commits(create_pr: bool) {
     if create_pr {
         let main_files = collect_file_paths(&test_repo).await;
         assert!(!main_files.iter().any(|p| p.ends_with(".txt") || p.ends_with(".bin")), "main should be untouched");
+    } else {
+        let skipped = Arc::new(UnchangedCounter::default());
+        test_repo
+            .upload_folder()
+            .folder_path(dir.path().to_path_buf())
+            .commit_message("re-upload unchanged folder")
+            .progress(Progress::from(skipped.clone() as Arc<dyn ProgressHandler>))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(count_commits(&test_repo, "main").await, commits_after, "re-upload should make no commit");
+        assert_eq!(
+            skipped.0.load(Ordering::SeqCst),
+            300 + lfs_files.len(),
+            "every file should be skipped as unchanged"
+        );
     }
 
     delete_test_repo(&client, &repo_id).await;
+}
+
+#[derive(Default)]
+struct UnchangedCounter(AtomicUsize);
+
+impl ProgressHandler for UnchangedCounter {
+    fn on_progress(&self, event: &ProgressEvent) {
+        if let ProgressEvent::Upload(UploadEvent::FilesSkipped { unchanged, .. }) = event {
+            self.0.fetch_add(*unchanged, Ordering::SeqCst);
+        }
+    }
 }
 
 #[tokio::test]

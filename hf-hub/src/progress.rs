@@ -140,6 +140,10 @@ use std::sync::Arc;
 pub trait ProgressHandler: Send + Sync {
     /// Invoked by the library for each progress event. The `event` reference is
     /// only valid for the duration of the call.
+    ///
+    /// Called from async tasks, sometimes while a lock that keeps events ordered is
+    /// held: return quickly and never block. Hand slow work such as terminal I/O to
+    /// another thread.
     fn on_progress(&self, event: &ProgressEvent);
 }
 
