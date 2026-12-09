@@ -938,8 +938,9 @@ impl<T: RepoType> HFRepository<T> {
     /// made (and no pull request opened) and the returned [`CommitInfo`] describes the revision's current head.
     ///
     /// Deletes requested through `delete_patterns` are committed with the final batch (or alone, when
-    /// nothing else changed), never with an earlier one, and skip every path uploaded by this call and
-    /// the root `.gitattributes`. If the upload fails before its final commit, nothing is deleted.
+    /// nothing else changed), never with an earlier one; a long delete list is split over several final
+    /// commits. They skip every path uploaded by this call and the root `.gitattributes`. If the upload
+    /// fails before its final commit, nothing is deleted.
     /// **Breaking change:** `delete_patterns` used to be matched against repo-root paths and deleted in
     /// the first commit; they now follow `huggingface_hub` and only match files under `path_in_repo`.
     ///
@@ -983,8 +984,8 @@ impl<T: RepoType> HFRepository<T> {
     ///   `path_in_repo`). When set, only files matching at least one pattern are uploaded.
     /// - `ignore_patterns`: globs of local files to skip. Matched against the same `folder_path`-relative paths as
     ///   `allow_patterns`.
-    /// - `delete_patterns`: globs of *remote* files to delete in the final commit. Only files under `path_in_repo` are
-    ///   candidates, and each is matched by its path relative to `path_in_repo` — e.g., with `path_in_repo =
+    /// - `delete_patterns`: globs of *remote* files to delete in the final commit(s). Only files under `path_in_repo`
+    ///   are candidates, and each is matched by its path relative to `path_in_repo` — e.g., with `path_in_repo =
     ///   "checkpoints"`, `*.bin` removes every remote `.bin` file under `checkpoints/`.
     /// - `progress`: optional progress handler.
     #[cfg(not(target_family = "wasm"))]
@@ -1019,7 +1020,7 @@ impl<T: RepoType> HFRepository<T> {
         /// Globs of local files to skip. Matched against the same `folder_path`-relative paths as
         /// `allow_patterns`.
         ignore_patterns: Option<Vec<String>>,
-        /// Globs of *remote* files to delete in the final commit. Only files under `path_in_repo` are
+        /// Globs of *remote* files to delete in the final commit(s). Only files under `path_in_repo` are
         /// candidates, and each is matched by its path relative to `path_in_repo`.
         delete_patterns: Option<Vec<String>>,
         /// Progress handler.
