@@ -2290,6 +2290,9 @@ mod tests {
         IgnoreRange,
         /// Send a complete response holding only the first 10 bytes of the file.
         Short,
+        /// Honor the `Range` but echo the whole-file `X-Linked-Size` on the 206, as some CDN
+        /// edges do.
+        LinkedSizeOnPartial,
     }
 
     fn cut_first(get: usize) -> FlakyReply {
@@ -2345,9 +2348,14 @@ mod tests {
                     Some((start, end)) => {
                         let start: usize = start.parse().unwrap();
                         let end: usize = if end.is_empty() { len - 1 } else { end.parse().unwrap() };
+                        let linked_size = if reply == FlakyReply::LinkedSizeOnPartial {
+                            format!("X-Linked-Size: {len}\r\n")
+                        } else {
+                            String::new()
+                        };
                         (
                             "206 Partial Content",
-                            format!("Content-Range: bytes {start}-{end}/{len}\r\n"),
+                            format!("Content-Range: bytes {start}-{end}/{len}\r\n{linked_size}"),
                             &FLAKY_BODY[start..=end],
                         )
                     },
@@ -2362,7 +2370,10 @@ mod tests {
                 let sent = match reply {
                     FlakyReply::Cut => &slice[..5.min(slice.len())],
                     FlakyReply::CutBeforeBody => &[][..],
-                    FlakyReply::Full | FlakyReply::IgnoreRange | FlakyReply::Short => slice,
+                    FlakyReply::Full
+                    | FlakyReply::IgnoreRange
+                    | FlakyReply::Short
+                    | FlakyReply::LinkedSizeOnPartial => slice,
                 };
                 let socket = socket.get_mut();
                 let _ = socket.write_all(head.as_bytes()).await;
@@ -2446,6 +2457,34 @@ mod tests {
             assert_eq!(bytes.as_ref(), &FLAKY_BODY[2..18], "stream={stream}");
             assert_ranges(&get_ranges, &[Some("2-17"), Some("7-17")]);
         }
+    }
+
+    /// `X-Linked-Size` reports the whole file, so a 206 that echoes it must not override the
+    /// range length: the size check would otherwise compare the range against the full file.
+    #[tokio::test]
+    async fn ranged_downloads_ignore_linked_size_on_partial_content() {
+        for stream in [false, true] {
+            let (endpoint, get_ranges) = start_flaky_file_server(|_| FlakyReply::LinkedSizeOnPartial).await;
+
+            let bytes = download_model_bytes(&flaky_client(&endpoint), stream, Some(2..18), None)
+                .await
+                .unwrap_or_else(|err| panic!("stream={stream}: ranged download should succeed: {err:?}"));
+
+            assert_eq!(bytes.as_ref(), &FLAKY_BODY[2..18], "stream={stream}");
+            assert_ranges(&get_ranges, &[Some("2-17")]);
+        }
+
+        let (endpoint, _) = start_flaky_file_server(|_| FlakyReply::LinkedSizeOnPartial).await;
+        let (content_length, stream) = flaky_client(&endpoint)
+            .model("owner", "repo")
+            .download_file_stream()
+            .filename("model.bin")
+            .range(2..18u64)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(content_length, Some(16));
+        assert_eq!(collect_bytes(stream).await.unwrap().as_ref(), &FLAKY_BODY[2..18]);
     }
 
     /// Downloads `model.bin` into a fresh cache (`to_cache`) or local dir, returning the temp dir
