@@ -44,7 +44,7 @@ fn prod_api() -> Option<HFClient> {
 }
 
 fn default_api() -> Option<HFClient> {
-    let token = std::env::var(HF_TOKEN).ok()?;
+    let token = local_token()?;
     let endpoint = std::env::var(HF_ENDPOINT).unwrap_or_else(|_| PROD_ENDPOINT.to_string());
     Some(build_client(&token, &endpoint))
 }

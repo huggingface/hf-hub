@@ -32,7 +32,7 @@ fn api() -> Option<HFClient> {
                 .expect("Failed to create HFClient"),
         )
     } else {
-        let token = std::env::var(HF_TOKEN).ok()?;
+        let token = local_token()?;
         Some(HFClientBuilder::new().token(token).build().expect("Failed to create HFClient"))
     }
 }
