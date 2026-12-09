@@ -15,7 +15,7 @@
 # Requirements:
 #   - Nightly Rust toolchain with `rust-src` (`rustup component add
 #     rust-src --toolchain nightly`)
-#   - `wasm-bindgen-cli` 0.2.121 (installed automatically if missing)
+#   - `wasm-bindgen-cli` 0.2.130 (installed automatically if missing)
 #   - One of Chrome + chromedriver, Firefox + geckodriver, or Safari +
 #     safaridriver in PATH (selected via the relevant `*DRIVER` env var — see
 #     https://rustwasm.github.io/wasm-bindgen/wasm-bindgen-test/browsers.html).
@@ -26,7 +26,7 @@ set -ex
 
 cd "$(dirname "$0")"
 
-WASM_BINDGEN_VERSION="0.2.121"
+WASM_BINDGEN_VERSION="0.2.130"
 
 if command -v wasm-bindgen >/dev/null 2>&1; then
     INSTALLED_WASM_BINDGEN_VERSION="$(wasm-bindgen --version | awk '{print $2}')"
