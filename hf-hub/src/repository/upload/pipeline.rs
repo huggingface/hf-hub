@@ -6,10 +6,10 @@
 //! coordinator classifies and uploads the next batch while a committer waits for the previous one and
 //! commits it. xet computes each LFS file's sha256 while chunking (one read per file); files whose content
 //! matches the remote, and files the Hub ignores, are dropped before committing. A small
-//! folder lands as a single commit; a large one as several commits. Remote deletes ride the final commit, so
-//! an upload that fails midway never deletes anything (`huggingface_hub` instead sends them with the first
-//! commit). With `create_pr`, the pull request is opened right
-//! before the first commit and every commit targets its `refs/pr/N` ref.
+//! folder lands as a single commit; a large one as several commits. Remote deletes ride the final commit, split
+//! over several commits when long, so an upload that fails midway never deletes anything (`huggingface_hub`
+//! instead sends them with the first commit, which it can because it walks the whole folder first). With `create_pr`,
+//! the pull request is opened right before the first commit and every commit targets its `refs/pr/N` ref.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -874,19 +874,12 @@ impl<T: RepoType> HFRepository<T> {
             if let Some(aggregator) = &context.aggregator {
                 aggregator.finish_batch(progress_id, content_bytes);
             }
-            let adds = regular_adds;
-            if is_last && !context.committing_emitted.swap(true, Ordering::Relaxed) {
-                progress.emit(UploadEvent::Committing);
-            }
-            let mut pending_pieces = VecDeque::from([adds]);
-            while let Some(mut operations) = pending_pieces.pop_front() {
-                let add_count = operations.len();
-                if pending_pieces.is_empty() {
-                    operations.append(&mut deletes);
-                }
-                if operations.is_empty() {
-                    continue;
-                }
+            // Deletes follow the adds, so they land in the final job's last pieces; a long delete list is
+            // spread over several commits of the current size.
+            regular_adds.append(&mut deletes);
+            let mut pending_pieces = VecDeque::from(split_into_pieces(regular_adds, context.commit_size.current()));
+            while let Some(operations) = pending_pieces.pop_front() {
+                let operation_count = operations.len();
                 if stop.is_cancelled() {
                     return Err(stopped(&state, &last_info));
                 }
@@ -900,6 +893,9 @@ impl<T: RepoType> HFRepository<T> {
                         pr_num,
                         pr_url: self.pr_url(pr_num),
                     });
+                }
+                if is_last && !context.committing_emitted.swap(true, Ordering::Relaxed) {
+                    progress.emit(UploadEvent::Committing);
                 }
 
                 let started_at = Instant::now();
@@ -919,16 +915,12 @@ impl<T: RepoType> HFRepository<T> {
                 let info = match result {
                     Ok(info) => info,
                     Err(err) => {
-                        if add_count <= COMMIT_SIZE_SCALE[0] || is_non_retryable_commit_error(&err) {
+                        if operation_count <= COMMIT_SIZE_SCALE[0] || is_non_retryable_commit_error(&err) {
                             return Err(err);
                         }
                         context.commit_size.record_failure();
-                        let failed_deletes = operations.split_off(add_count);
-                        if !failed_deletes.is_empty() {
-                            deletes = failed_deletes;
-                        }
                         tracing::warn!(
-                            files = add_count,
+                            operations = operation_count,
                             retry_commit_size = context.commit_size.current(),
                             error = %err,
                             "commit failed; retrying in smaller chunks"
@@ -939,7 +931,7 @@ impl<T: RepoType> HFRepository<T> {
                         continue;
                     },
                 };
-                context.commit_size.record_success(started_at.elapsed(), add_count);
+                context.commit_size.record_success(started_at.elapsed(), operation_count);
                 state.committed += 1;
                 tracing::info!(
                     commit_index = state.committed - 1,
@@ -1573,8 +1565,8 @@ mod tests {
         assert_eq!(
             events,
             vec![
-                "committing".to_string(),
-                format!("pr_opened 3 {endpoint}/owner/repo/discussions/3")
+                format!("pr_opened 3 {endpoint}/owner/repo/discussions/3"),
+                "committing".to_string()
             ]
         );
     }
@@ -2046,7 +2038,8 @@ mod tests {
             ..upload_params()
         };
         let initial_index = 2;
-        let files = COMMIT_SIZE_SCALE[initial_index];
+        // One under the target, so the adds and the delete start out as a single commit.
+        let files = COMMIT_SIZE_SCALE[initial_index] - 1;
         let (result, requests, _) = run_upload(file_names(0..files), initial_index, hub, params).await;
         result.unwrap();
         let lowered = COMMIT_SIZE_SCALE[initial_index - 1];
@@ -2466,6 +2459,31 @@ mod tests {
         result.unwrap();
         assert_eq!(commit_files(&requests), vec![0]);
         assert_eq!(commit_deletes(&requests), vec![1]);
+    }
+
+    #[tokio::test]
+    async fn long_delete_list_is_split_and_resplit_on_failure() {
+        let deleted = 2 * COMMIT_SIZE_SCALE[1] + 5;
+        let hub = HubConfig {
+            tree: (0..deleted).map(|index| &*format!("old{index}.txt").leak()).collect(),
+            rejected_commits: 1,
+            reject_status: "500 Internal Server Error",
+            ..HubConfig::default()
+        };
+        let params = UploadOperationsParams {
+            delete_patterns: Some(vec!["*.txt".to_string()]),
+            ..upload_params()
+        };
+        let (result, requests, _) = run_upload(Vec::new(), 1, hub, params).await;
+        result.unwrap();
+        let lowest = COMMIT_SIZE_SCALE[0];
+        let resplit = COMMIT_SIZE_SCALE[1] / lowest;
+        let mut expected = vec![lowest; resplit];
+        expected.push(COMMIT_SIZE_SCALE[1] - resplit * lowest);
+        expected.retain(|&count| count > 0);
+        expected.extend([COMMIT_SIZE_SCALE[1], 5]);
+        assert_eq!(commit_deletes(&requests), expected);
+        assert_eq!(commit_deletes(&requests).iter().sum::<usize>(), deleted);
     }
 
     #[tokio::test]
