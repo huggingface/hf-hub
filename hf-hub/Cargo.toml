@@ -29,7 +29,7 @@ globset = "0.4"
 base64 = "0.22"
 pathdiff = "0.2"
 percent-encoding = "2"
-tokio-util = { version = "0.7", features = ["io"] }
+tokio-util = { version = "0.7", features = ["io", "rt"] }
 tracing = "0.1"
 hf-xet = { version = "1.8.2", default-features = false }
 sha2 = "0.11"

@@ -17,6 +17,8 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 pub(crate) struct RetryConfig {
     pub max_attempts: usize,
     pub base_delay: Duration,
+    /// Cap on each backoff delay before jitter; uncapped when `None`.
+    pub max_delay: Option<Duration>,
 }
 
 impl Default for RetryConfig {
@@ -24,6 +26,7 @@ impl Default for RetryConfig {
         Self {
             max_attempts: DEFAULT_MAX_ATTEMPTS,
             base_delay: DEFAULT_BASE_DELAY,
+            max_delay: None,
         }
     }
 }
@@ -178,12 +181,16 @@ type RetryDelays = std::iter::Take<std::iter::Map<ExponentialBackoff, fn(Duratio
 /// Yields at most `config.max_attempts` durations. With `base_delay = B` and `max_attempts = N`
 /// the pre-jitter schedule is `2B, 4B, 8B, ..., 2^N * B`; `jitter` multiplies each by a random
 /// factor in `[0, 1)`, so the total sleep budget is bounded above by `B * (2^(N+1) - 2)`.
+/// `max_delay` caps each pre-jitter delay.
 fn delay_strategy(config: &RetryConfig) -> RetryDelays {
     let base_ms = config.base_delay.as_millis().min(u64::MAX as u128) as u64;
-    ExponentialBackoff::from_millis(2)
-        .factor(base_ms)
-        .map(jitter as fn(Duration) -> Duration)
-        .take(config.max_attempts)
+    let backoff = ExponentialBackoff::from_millis(2).factor(base_ms);
+    match config.max_delay {
+        Some(max_delay) => backoff.max_delay(max_delay),
+        None => backoff,
+    }
+    .map(jitter as fn(Duration) -> Duration)
+    .take(config.max_attempts)
 }
 
 /// Retry the provided async request factory using the given config.
@@ -401,9 +408,20 @@ mod tests {
         let config = RetryConfig {
             max_attempts: 4,
             base_delay: Duration::from_millis(10),
+            max_delay: None,
         };
         let total: Duration = delay_strategy(&config).sum();
         assert!(total < Duration::from_millis(500), "total sleep budget {total:?} exceeds 500ms");
+    }
+
+    #[test]
+    fn retry_delays_are_capped_at_max_delay() {
+        let config = RetryConfig {
+            max_attempts: 8,
+            base_delay: Duration::from_secs(1),
+            max_delay: Some(Duration::from_secs(8)),
+        };
+        assert!(delay_strategy(&config).all(|delay| delay <= Duration::from_secs(8)));
     }
 
     fn response(status: u16, retry_after: Option<&str>) -> Response {
@@ -506,6 +524,7 @@ mod tests {
         let config = RetryConfig {
             max_attempts: 3,
             base_delay: Duration::from_millis(1),
+            max_delay: None,
         };
         let started = std::time::Instant::now();
         let response = retry(&config, || client.get(&url).send()).await.unwrap();
@@ -525,6 +544,7 @@ mod tests {
         let config = RetryConfig {
             max_attempts: 3,
             base_delay: Duration::from_millis(1),
+            max_delay: None,
         };
         let response = retry(&config, || client.get(&url).send()).await.unwrap();
 

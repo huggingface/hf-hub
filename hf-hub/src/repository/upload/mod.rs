@@ -35,6 +35,7 @@ use super::{AddSource, CommitInfo, CommitOperation, HFRepository, RepoTreeEntry,
 use crate::client::encode_ref;
 use crate::error::{HFError, HFResult};
 use crate::progress::{EmitEvent, Progress, UploadEvent};
+use crate::retry::RetryConfig;
 use crate::{constants, retry};
 
 /// Internal options struct for [`HFRepository::create_commit`]. Built by the bon-generated
@@ -50,6 +51,8 @@ struct CreateCommitParams<'a> {
     /// `path_in_repo` -> `(sha256_oid, size)` of adds already uploaded via xet. When set, the preupload
     /// step is skipped and every other add is inlined.
     pre_uploaded_lfs: Option<&'a HashMap<String, (String, u64)>>,
+    /// Retry policy for the commit request; the client's when `None`.
+    retry_config: Option<RetryConfig>,
 }
 
 /// Internal options struct for [`HFRepository::upload_file`].
@@ -194,7 +197,8 @@ impl<T: RepoType> HFRepository<T> {
         headers.insert(reqwest::header::CONTENT_TYPE, "application/x-ndjson".parse().unwrap());
 
         let create_pr = params.create_pr;
-        let response = retry::retry(self.hf_client.retry_config(), || {
+        let retry_config = params.retry_config.as_ref().unwrap_or(self.hf_client.retry_config());
+        let response = retry::retry(retry_config, || {
             let mut req = self
                 .hf_client
                 .http_client()
@@ -235,6 +239,7 @@ impl<T: RepoType> HFRepository<T> {
             parent_commit: params.parent_commit.clone(),
             progress: params.progress.clone(),
             pre_uploaded_lfs: None,
+            retry_config: None,
         })
         .await
     }
@@ -254,6 +259,7 @@ impl<T: RepoType> HFRepository<T> {
             parent_commit: None,
             progress: None,
             pre_uploaded_lfs: None,
+            retry_config: None,
         })
         .await
     }
@@ -294,6 +300,7 @@ impl<T: RepoType> HFRepository<T> {
             parent_commit: None,
             progress: None,
             pre_uploaded_lfs: None,
+            retry_config: None,
         })
         .await
     }
@@ -704,6 +711,37 @@ async fn prepare_source(source: &AddSource) -> HFResult<(u64, Vec<u8>, String)> 
     }
 }
 
+/// Size and preupload sample of a source, reading only its first [`PREUPLOAD_SAMPLE_SIZE`] bytes.
+#[cfg(not(target_family = "wasm"))]
+async fn prepare_sample(source: &AddSource) -> HFResult<(u64, Vec<u8>)> {
+    match source {
+        AddSource::Bytes(bytes) => Ok((bytes.len() as u64, bytes[..bytes.len().min(PREUPLOAD_SAMPLE_SIZE)].to_vec())),
+        AddSource::Stream(s) => {
+            let mut stream = s.open();
+            let mut sample = Vec::with_capacity(PREUPLOAD_SAMPLE_SIZE);
+            while sample.len() < PREUPLOAD_SAMPLE_SIZE {
+                let Some(chunk) = stream.next().await else {
+                    break;
+                };
+                let chunk = chunk?;
+                let take = (PREUPLOAD_SAMPLE_SIZE - sample.len()).min(chunk.len());
+                sample.extend_from_slice(&chunk[..take]);
+            }
+            Ok((s.size(), sample))
+        },
+        AddSource::File(path) => {
+            blocking_file_io(path, "preupload sample", |path| {
+                let file = std::fs::File::open(path)?;
+                let size = file.metadata()?.len();
+                let mut sample = Vec::with_capacity(PREUPLOAD_SAMPLE_SIZE);
+                file.take(PREUPLOAD_SAMPLE_SIZE as u64).read_to_end(&mut sample)?;
+                Ok((size, sample))
+            })
+            .await
+        },
+    }
+}
+
 /// Git blob SHA-1 of a source (`sha1("blob {size}\0" + content)`), the oid the Hub reports for regular files.
 #[cfg(not(target_family = "wasm"))]
 async fn git_blob_sha1(source: &AddSource, size: u64) -> HFResult<String> {
@@ -779,6 +817,7 @@ mod tests {
             |err: super::HFError| matches!(&err, super::HFError::LocalIo { path, .. } if path == &missing);
         assert!(names_missing(super::read_source_bytes(&source).await.unwrap_err()));
         assert!(names_missing(super::prepare_source(&source).await.unwrap_err()));
+        assert!(names_missing(super::prepare_sample(&source).await.unwrap_err()));
         assert!(names_missing(super::git_blob_sha1(&source, 0).await.unwrap_err()));
     }
 
@@ -866,6 +905,7 @@ impl<T: RepoType> HFRepository<T> {
             parent_commit,
             progress,
             pre_uploaded_lfs: None,
+            retry_config: None,
         }))
         .await
     }
@@ -924,16 +964,17 @@ impl<T: RepoType> HFRepository<T> {
 
     /// Upload a local folder to a repository.
     ///
-    /// The folder is walked on the blocking thread pool in chunks pulled by a multi-commit pipeline, so hashing,
-    /// uploading and committing start before the walk finishes. A small folder lands as a single commit; a large one
-    /// is split across several sequential commits whose size adapts to how fast the Hub accepts them (mirroring
-    /// `huggingface_hub`), with LFS content for the next commit uploading while the current one is created. Each
+    /// The folder is walked on the blocking thread pool in chunks pulled by a multi-commit pipeline, so uploading
+    /// and committing start before the walk finishes. A small folder lands as a single commit; a large one is split
+    /// across several sequential commits whose size adapts to how fast the Hub accepts them (mirroring
+    /// `huggingface_hub`), with the next batches' LFS content uploading while the current one is committed. Each
     /// commit reports [`UploadEvent::CommitCompleted`], and the returned [`CommitInfo`] describes the last one.
     ///
     /// Later commits are titled `"{commit_message} (part N)"`. `parent_commit`, if set, only guards the
     /// first commit. Files whose content already matches the remote, or that the Hub reports as ignored,
-    /// are skipped; a batch left empty makes no commit. When nothing is uploaded or deleted, no commit is
-    /// made (and no pull request opened) and the returned [`CommitInfo`] describes the revision's current head.
+    /// are skipped and reported through [`UploadEvent::FilesSkipped`]; a batch left empty makes no commit. When nothing
+    /// is uploaded or deleted, no commit is made (and no pull request opened) and the returned [`CommitInfo`]
+    /// describes the revision's current head.
     ///
     /// Deletes requested through `delete_patterns` are committed with the final batch (or alone, when
     /// nothing else changed), never with an earlier one; a long delete list is split over several final

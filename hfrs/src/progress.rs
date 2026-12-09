@@ -39,6 +39,8 @@ struct ProgressState {
     /// Line for the first landed commit, held back until a second commit shows the upload is
     /// multi-commit; single-commit uploads print no per-commit lines.
     first_commit_line: Option<String>,
+    /// Unchanged and ignored files left out of the current upload, printed when it completes.
+    skipped_files: (usize, usize),
 }
 
 fn bytes_style() -> ProgressStyle {
@@ -120,6 +122,7 @@ impl CliProgressHandler {
                 upload_bars_active: false,
                 upload_total_files: 0,
                 first_commit_line: None,
+                skipped_files: (0, 0),
             }),
         }
     }
@@ -246,6 +249,7 @@ impl CliProgressHandler {
             } => {
                 state.upload_total_files = *total_files;
                 state.first_commit_line = None;
+                state.skipped_files = (0, 0);
                 if let Some(spinner) = state.spinner.take() {
                     spinner.finish_and_clear();
                     self.multi.remove(&spinner);
@@ -348,8 +352,18 @@ impl CliProgressHandler {
                 bar.enable_steady_tick(std::time::Duration::from_millis(100));
                 state.spinner = Some(bar);
             },
+            UploadEvent::FilesSkipped { unchanged, ignored } => {
+                state.skipped_files.0 += unchanged;
+                state.skipped_files.1 += ignored;
+            },
             UploadEvent::Complete => {
                 state.first_commit_line = None;
+                let (unchanged, ignored) = std::mem::take(&mut state.skipped_files);
+                if unchanged + ignored > 0 {
+                    let _ = self
+                        .multi
+                        .println(format!("  skipped {unchanged} unchanged and {ignored} ignored files"));
+                }
                 self.cleanup_upload_bars(&mut state);
                 if let Some(spinner) = state.spinner.take() {
                     spinner.finish_and_clear();
