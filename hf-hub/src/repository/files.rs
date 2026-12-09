@@ -354,9 +354,16 @@ pub(super) fn extract_commit_hash(response: &reqwest::Response) -> Option<String
         .map(|s| s.to_string())
 }
 
+/// Size in bytes of the content a response describes.
+///
+/// `X-Linked-Size` wins for full responses and for redirects, whose `Content-Length` describes the
+/// redirect body rather than the target file. A `206` instead reports its range length through
+/// `Content-Length`.
 pub(crate) fn extract_file_size(response: &reqwest::Response) -> Option<u64> {
     let headers = response.headers();
-    if let Some(linked_size) = headers.get(constants::HEADER_X_LINKED_SIZE) {
+
+    let partial_content = response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+    if !partial_content && let Some(linked_size) = headers.get(constants::HEADER_X_LINKED_SIZE) {
         return linked_size.to_str().ok().and_then(|value| value.parse().ok());
     }
 
@@ -442,6 +449,20 @@ mod tests {
     fn extract_file_size_trusts_linked_size_on_redirect() {
         let resp = response_with(307, &[("x-linked-size", "818"), ("content-length", "341")]);
         assert_eq!(extract_file_size(&resp), Some(818));
+    }
+
+    #[test]
+    fn extract_file_size_ignores_linked_size_on_partial_content() {
+        // A 206's Content-Length is the length of the returned range, while X-Linked-Size still
+        // describes the whole file. Some CDN edges echo both.
+        let resp = response_with(206, &[("x-linked-size", "818"), ("content-length", "20")]);
+        assert_eq!(extract_file_size(&resp), Some(20));
+    }
+
+    #[test]
+    fn extract_file_size_partial_content_without_content_length() {
+        let resp = response_with(206, &[("x-linked-size", "818")]);
+        assert_eq!(extract_file_size(&resp), None);
     }
 
     #[test]
