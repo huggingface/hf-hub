@@ -679,9 +679,6 @@ impl<T: RepoType> HFRepository<T> {
                 mut deletes,
                 is_last,
             } = job;
-            if is_last && !context.committing_emitted.swap(true, Ordering::Relaxed) {
-                progress.emit(UploadEvent::Committing);
-            }
             let mut pending_pieces = VecDeque::from([adds]);
             while let Some(mut operations) = pending_pieces.pop_front() {
                 let add_count = operations.len();
@@ -701,6 +698,9 @@ impl<T: RepoType> HFRepository<T> {
                         pr_num,
                         pr_url: self.pr_url(pr_num),
                     });
+                }
+                if is_last && !context.committing_emitted.swap(true, Ordering::Relaxed) {
+                    progress.emit(UploadEvent::Committing);
                 }
 
                 let started_at = Instant::now();
@@ -1300,8 +1300,8 @@ mod tests {
         assert_eq!(
             events,
             vec![
-                "committing".to_string(),
-                format!("pr_opened 3 {endpoint}/owner/repo/discussions/3")
+                format!("pr_opened 3 {endpoint}/owner/repo/discussions/3"),
+                "committing".to_string()
             ]
         );
     }
