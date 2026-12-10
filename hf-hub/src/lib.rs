@@ -188,7 +188,8 @@
 //! [`HFClientBuilder::cache_enabled(false)`][HFClientBuilder::cache_enabled], or
 //! bypass it per-request by setting `.local_dir(...)` on the download builder.
 //! Use [`HFClient::scan_cache`][crate::HFClient::scan_cache] to inspect what's
-//! cached on disk.
+//! cached on disk, and [`HFCacheInfo::delete_revisions`][crate::cache::HFCacheInfo::delete_revisions]
+//! to free space.
 //!
 //! ## Cargo features
 //!

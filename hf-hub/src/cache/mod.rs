@@ -11,6 +11,13 @@
 //! often share the same blob, which is why repo-level sizes are deduplicated
 //! while revision-level sizes are not — see [`CachedRepoInfo::size_on_disk`]
 //! and [`CachedRevisionInfo::size_on_disk`].
+//!
+//! Python `huggingface_hub` may also store Xet payloads once in a cache-wide shared-blob
+//! store (`<cache>/blobs/<hash[:2]>/<hash>`), with each repo's `blobs/<etag>` a symlink into
+//! it. Scans and deletions account for that layout.
+//!
+//! To free space, build a [`DeleteCacheStrategy`] with [`HFCacheInfo::delete_revisions`] or
+//! [`HFCacheInfo::delete_files`], then [execute](DeleteCacheStrategy::execute) it.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,13 +28,17 @@ use bon::bon;
 use crate::client::HFClient;
 use crate::error::HFResult;
 
+pub mod delete;
+mod shared_blobs;
 pub(crate) mod storage;
+
+pub use delete::DeleteCacheStrategy;
 
 /// A single file in a cached revision.
 ///
 /// `file_path` is the pointer in the `snapshots/` tree (a symlink on Unix);
-/// `blob_path` is the canonical location of the underlying content under
-/// `blobs/`. Both paths refer to the same bytes.
+/// `blob_path` is the repo's `blobs/<etag>` entry it points to. Both paths
+/// refer to the same bytes.
 #[derive(Debug, Clone)]
 pub struct CachedFileInfo {
     /// Path of the file relative to its revision's snapshot root, including
@@ -36,8 +47,11 @@ pub struct CachedFileInfo {
     /// Absolute path of the pointer file inside the `snapshots/` tree.
     /// Symlink on Unix, regular file (a copy of the blob) on Windows.
     pub file_path: PathBuf,
-    /// Absolute path of the actual blob under `blobs/`, after resolving
-    /// `file_path`. Multiple revisions can point at the same blob.
+    /// Absolute path of the blob `file_path` links to, normally the repo's
+    /// `blobs/<etag>`. Only the first symlink hop is followed: with the shared-blob
+    /// store, `blobs/<etag>` is itself a link into `<cache>/blobs/`. Equal to
+    /// `file_path` when the pointer is a copy rather than a symlink. Multiple
+    /// revisions can point at the same blob.
     pub blob_path: PathBuf,
     /// Size of the blob in bytes.
     pub size_on_disk: u64,
@@ -64,7 +78,8 @@ pub struct CachedRevisionInfo {
     /// Refs (branches, tags, `refs/pr/<n>`, …) that point at this commit.
     /// May be empty for revisions only reachable by SHA.
     pub refs: Vec<String>,
-    /// Latest blob modification time across the files in this revision.
+    /// Latest blob modification time across the files in this revision, or the
+    /// snapshot directory's modification time if it holds no files.
     pub last_modified: SystemTime,
 }
 
@@ -86,9 +101,11 @@ pub struct CachedRepoInfo {
     pub nb_files: usize,
     /// Bytes used on disk for unique blobs, with shared blobs counted once.
     pub size_on_disk: u64,
-    /// Latest blob access time across all revisions.
+    /// Latest blob access time across all revisions, or the repo folder's
+    /// access time if it holds no blobs.
     pub last_accessed: SystemTime,
-    /// Latest blob modification time across all revisions.
+    /// Latest blob modification time across all revisions, or the repo folder's
+    /// modification time if it holds no blobs.
     pub last_modified: SystemTime,
 }
 
@@ -99,15 +116,39 @@ pub struct CachedRepoInfo {
 /// during scanning.
 #[derive(Debug, Clone)]
 pub struct HFCacheInfo {
-    /// Cache directory that was scanned.
+    /// Cache directory that was scanned, with symlinks resolved.
     pub cache_dir: PathBuf,
     /// Cached repositories discovered under `cache_dir`.
     pub repos: Vec<CachedRepoInfo>,
-    /// Sum of [`CachedRepoInfo::size_on_disk`] across all repos.
+    /// Physical size of cached blobs. A payload in the shared-blob store is counted
+    /// once even when several repos reference it, and store payloads no repo
+    /// references are included, so this can be smaller than the sum of
+    /// [`CachedRepoInfo::size_on_disk`].
     pub size_on_disk: u64,
+    /// Orphaned `<repo>/blobs/*.incomplete` files left behind by interrupted downloads.
+    pub incomplete_files: Vec<CachedIncompleteFileInfo>,
     /// Entries that could not be fully scanned — for example, snapshot
     /// pointers whose blobs are missing or unreadable.
     pub warnings: Vec<CacheScanWarning>,
+}
+
+impl HFCacheInfo {
+    /// Sum of [`CachedIncompleteFileInfo::size_on_disk`] across all incomplete files.
+    pub fn incomplete_size_on_disk(&self) -> u64 {
+        self.incomplete_files.iter().map(|file| file.size_on_disk).sum()
+    }
+}
+
+/// A partial download left in a repo's `blobs/` folder.
+///
+/// Interrupted downloads leave `<cache>/<repo>/blobs/<etag>.incomplete` files behind. They are
+/// not part of any revision, so [`HFClient::scan_cache`] reports them separately.
+#[derive(Debug, Clone)]
+pub struct CachedIncompleteFileInfo {
+    /// Path of the `.incomplete` file.
+    pub file_path: PathBuf,
+    /// Size of the partially downloaded file in bytes.
+    pub size_on_disk: u64,
 }
 
 /// A non-fatal problem found while scanning the cache.
@@ -141,8 +182,9 @@ impl HFClient {
     /// Scan the configured cache directory and return a summary of all cached repositories,
     /// revisions, and files.
     ///
-    /// If the cache directory does not exist, returns an [`HFCacheInfo`] with no repos and zero
-    /// size — not an error. Unreadable blobs and dangling snapshot pointers are reported via
+    /// Returns [`HFError::CacheNotFound`](crate::HFError::CacheNotFound) if the cache directory
+    /// does not exist and [`HFError::InvalidParameter`](crate::HFError::InvalidParameter) if it
+    /// is a file. Unreadable blobs and dangling snapshot pointers are reported via
     /// [`HFCacheInfo::warnings`] rather than failing the scan.
     #[builder(finish_fn = send, derive(Debug, Clone))]
     pub async fn scan_cache(&self) -> HFResult<HFCacheInfo> {
