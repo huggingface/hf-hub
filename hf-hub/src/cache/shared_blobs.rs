@@ -10,6 +10,8 @@
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -273,7 +275,6 @@ fn open_lock(path: &Path) -> std::io::Result<File> {
     options.write(true).create(true).truncate(false);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW).mode(0o666);
     }
     let file = options.open(path)?;
@@ -285,7 +286,6 @@ fn open_lock(path: &Path) -> std::io::Result<File> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         // Fails when another user owns the file; whoever created it already set the mode.
         let _ = file.set_permissions(std::fs::Permissions::from_mode(0o666));
     }
@@ -312,7 +312,6 @@ fn rewrite_manifest(manifest: &Path, references: &HashSet<PathBuf>, cache_dir: &
         file.write_all(content.as_bytes())?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
             file.set_permissions(std::fs::Permissions::from_mode(0o666))?;
         }
         file.sync_all()?;
