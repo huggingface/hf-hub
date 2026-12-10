@@ -51,6 +51,35 @@ use crate::client::HFClient;
 use crate::error::{HFError, HFResult};
 use crate::{constants, retry};
 
+/// Hash algorithm of a repository's Git object ids, as in Git's `extensions.objectFormat`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GitHashAlgorithm {
+    /// SHA-1 object ids (40 hex characters).
+    Sha1,
+    /// SHA-256 object ids (64 hex characters).
+    Sha256,
+}
+
+impl GitHashAlgorithm {
+    /// Algorithm that produced the full hex Git object id `id`, `None` when `id` is not one.
+    pub(crate) fn of_object_id(id: &str) -> Option<Self> {
+        if !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        match id.len() {
+            40 => Some(Self::Sha1),
+            64 => Some(Self::Sha256),
+            _ => None,
+        }
+    }
+}
+
+/// Whether `id` is a full hex Git object id, SHA-1 or SHA-256.
+pub(crate) fn is_object_id(id: &str) -> bool {
+    GitHashAlgorithm::of_object_id(id).is_some()
+}
+
 /// Access-gating mode for a repository.
 ///
 /// Controls whether users must request access and how requests are approved.

@@ -16,6 +16,8 @@ use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio_util::io::StreamReader;
 
+use super::is_object_id;
+
 /// Errors produced while parsing raw diff lines into [`HFFileDiff`] values.
 ///
 /// These errors surface on the stream returned by
@@ -127,10 +129,6 @@ impl From<char> for GitStatus {
             _ => Self::Unknown,
         }
     }
-}
-
-fn is_object_id(id: &str) -> bool {
-    matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Parse a single line of HF raw diff output into an `HFFileDiff`.
