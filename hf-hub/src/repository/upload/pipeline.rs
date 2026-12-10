@@ -53,7 +53,7 @@ const FORBIDDEN_FOLDERS: [&str; 2] = [".git", ".cache"];
 /// landed. `huggingface_hub` behaves the same in both cases.
 const COMMIT_RETRY_BASE_DELAY: Duration = Duration::from_millis(500);
 const COMMIT_RETRY_MAX_DELAY: Duration = Duration::from_secs(8);
-/// Files of a preupload chunk read at once, for its preupload sample or its git blob sha1.
+/// Files of a preupload chunk read at once, for its preupload sample or its git blob id.
 const SOURCE_READ_CONCURRENCY: usize = 8;
 /// Files-per-commit ladder; grows after fast full commits, shrinks after slow or failed ones.
 const COMMIT_SIZE_SCALE: [usize; 10] = [20, 50, 75, 100, 125, 200, 250, 400, 600, 1000];
@@ -734,7 +734,7 @@ impl<T: RepoType> HFRepository<T> {
                     let lfs = size > 0 && info.upload_mode == "lfs";
                     if !lfs
                         && let Some(remote_oid) = info.oid.as_deref()
-                        && let Some(algorithm) = GitHashAlgorithm::of_object_id(remote_oid)
+                        && let Some(algorithm) = GitHashAlgorithm::from_object_id(remote_oid)
                         && remote_oid == git_blob_id(&operation.source, size, algorithm).await?
                     {
                         tracing::debug!(path = operation.path_in_repo.as_str(), "skipping unchanged file");
@@ -2594,7 +2594,11 @@ mod tests {
             .await
             .unwrap();
         let hub = HubConfig {
-            remote_oids: HashMap::from([("f0.txt".to_string(), remote_x), ("f1.txt".to_string(), "0".repeat(64))]),
+            remote_oids: HashMap::from([
+                ("f0.txt".to_string(), remote_x),
+                ("f1.txt".to_string(), "0".repeat(64)),
+                ("f2.txt".to_string(), "not-an-oid".to_string()),
+            ]),
             ..HubConfig::default()
         };
         let (result, _, commit_bodies) =

@@ -50,7 +50,7 @@ pub struct CachedFileInfo {
 /// A cached revision (commit) of a repository.
 #[derive(Debug, Clone)]
 pub struct CachedRevisionInfo {
-    /// Full 40-character commit SHA.
+    /// Full commit SHA: 40 hex characters on SHA-1 repos, 64 on SHA-256.
     pub commit_hash: String,
     /// Directory of pointer files for this revision
     /// (`<cache>/<repo_folder>/snapshots/<commit_hash>/`).

@@ -549,7 +549,7 @@ impl<T: RepoType> HFRepository<T> {
 struct PreuploadFileInfo {
     path: String,
     upload_mode: String,
-    /// Current remote oid: the sha256 for LFS files, the git blob sha1 otherwise. Absent for new files.
+    /// Current remote oid: the sha256 for LFS files, the git blob id otherwise. Absent for new files.
     #[serde(default)]
     oid: Option<String>,
     /// Whether the Hub ignores this path (e.g., `.gitignore` rules), in which case it is not committed.
@@ -788,6 +788,8 @@ async fn hash_git_blob<D: Digest + Send + 'static>(source: &AddSource, size: u64
 mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+    use super::GitHashAlgorithm::{Sha1, Sha256};
+
     #[tokio::test]
     async fn inline_entry_round_trips() {
         let mut body = b"header\n".to_vec();
@@ -809,7 +811,6 @@ mod tests {
 
     #[tokio::test]
     async fn git_blob_id_matches_git_hash_object() {
-        use super::GitHashAlgorithm::{Sha1, Sha256};
         for (algorithm, content, expected) in [
             (Sha1, b"x".as_slice(), "c1b0730e0133447badcfd47fd144e254807b06e1"),
             (Sha1, b"".as_slice(), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"),
