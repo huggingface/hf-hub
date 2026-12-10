@@ -105,8 +105,8 @@ fn raw_target(blob_path: &Path, cache_dir: &Path) -> std::io::Result<Option<Path
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let blob_path = normalize(blob_path);
-    let target = match blob_path.parent() {
+    let normalized_blob_path = normalize(blob_path);
+    let target = match normalized_blob_path.parent() {
         Some(parent) if link_target.is_relative() => normalize(&parent.join(link_target)),
         _ => normalize(&link_target),
     };

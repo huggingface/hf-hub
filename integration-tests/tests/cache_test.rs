@@ -954,6 +954,57 @@ async fn test_download_to_local_dir_no_cache() {
     assert!(cache_entries.is_empty(), "Cache should have no repo folders when using local_dir");
 }
 
+#[tokio::test]
+async fn test_scan_and_delete_downloaded_cache() {
+    let Some(_) = api() else { return };
+    let cache_dir = tempfile::tempdir().unwrap();
+    let client = api_with_cache(cache_dir.path());
+    let repo = client.model(TEST_MODEL_PARTS.0, TEST_MODEL_PARTS.1);
+    for filename in ["config.json", "tokenizer_config.json"] {
+        repo.download_file().filename(filename).send().await.unwrap();
+    }
+
+    let cache = client.scan_cache().send().await.unwrap();
+    assert!(cache.warnings.is_empty(), "unexpected warnings: {:?}", cache.warnings);
+    let [cached_repo] = cache.repos.as_slice() else {
+        panic!("expected one cached repo, got {:?}", cache.repos);
+    };
+    assert_eq!(cached_repo.repo_id, TEST_MODEL_REPO_ID);
+    let [revision] = cached_repo.revisions.as_slice() else {
+        panic!("expected one cached revision, got {:?}", cached_repo.revisions);
+    };
+    assert_eq!(revision.files.len(), 2);
+    let config = revision.files.iter().find(|file| file.file_name == "config.json").unwrap();
+
+    let strategy = cache.delete_files([config]);
+    assert_eq!(strategy.expected_freed_size, config.size_on_disk);
+    strategy.execute().unwrap();
+    assert!(!config.file_path.exists());
+    assert!(!config.blob_path.exists());
+
+    let cache = client.scan_cache().send().await.unwrap();
+    let [cached_repo] = cache.repos.as_slice() else {
+        panic!("expected one cached repo after file deletion, got {:?}", cache.repos);
+    };
+    let [revision] = cached_repo.revisions.as_slice() else {
+        panic!("expected one cached revision after file deletion, got {:?}", cached_repo.revisions);
+    };
+    let remaining: Vec<&str> = revision.files.iter().map(|file| file.file_name.as_str()).collect();
+    assert_eq!(remaining, ["tokenizer_config.json"]);
+    assert_eq!(cache.size_on_disk, revision.files[0].size_on_disk);
+
+    let repo_path = cached_repo.repo_path.clone();
+    let strategy = cache.delete_revisions([revision.commit_hash.as_str()]);
+    assert_eq!(strategy.repos, [repo_path.clone()].into());
+    assert_eq!(strategy.expected_freed_size, cache.size_on_disk);
+    strategy.execute().unwrap();
+    assert!(!repo_path.exists());
+
+    let cache = client.scan_cache().send().await.unwrap();
+    assert!(cache.repos.is_empty(), "expected empty cache, got {:?}", cache.repos);
+    assert_eq!(cache.size_on_disk, 0);
+}
+
 // =============================================================================
 // Concurrent downloads
 // =============================================================================
