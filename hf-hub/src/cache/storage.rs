@@ -320,9 +320,18 @@ pub(crate) async fn scan_cache_dir(cache_dir: &Path) -> HFResult<HFCacheInfo> {
         .map_err(|e| HFError::Other(format!("Cache scan task failed: {e}")))?
 }
 
+/// Rewrite `\\?\UNC\server\share\...` (left verbatim by `dunce`) as `\\server\share\...`,
+/// matching Python's `Path.resolve()`.
+fn strip_verbatim_unc_prefix(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|s| s.strip_prefix(r"\\?\UNC\")) {
+        Some(rest) => PathBuf::from(format!(r"\\{rest}")),
+        None => path,
+    }
+}
+
 fn scan_cache_dir_blocking(cache_dir: &Path) -> HFResult<HFCacheInfo> {
     let cache_dir = match dunce::canonicalize(cache_dir) {
-        Ok(resolved) => resolved,
+        Ok(resolved) => strip_verbatim_unc_prefix(resolved),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(HFError::CacheNotFound {
                 cache_dir: cache_dir.to_path_buf(),
@@ -453,10 +462,20 @@ mod tests {
     use super::{
         acquire_lock, blob_path, create_pointer_symlink, create_pointer_without_symlink, is_commit_hash, lock_path,
         no_exist_path, parse_repo_folder_name, read_commit_refs, read_ref, ref_path, repo_folder_name, scan_cache_dir,
-        snapshot_path, write_ref,
+        snapshot_path, strip_verbatim_unc_prefix, write_ref,
     };
     use crate::cache::CacheScanWarning;
     use crate::error::HFError;
+
+    #[test]
+    fn test_strip_verbatim_unc_prefix() {
+        assert_eq!(
+            strip_verbatim_unc_prefix(PathBuf::from(r"\\?\UNC\server\share\cache")),
+            PathBuf::from(r"\\server\share\cache")
+        );
+        assert_eq!(strip_verbatim_unc_prefix(PathBuf::from(r"\\?\C:\cache")), PathBuf::from(r"\\?\C:\cache"));
+        assert_eq!(strip_verbatim_unc_prefix(PathBuf::from("/var/cache")), PathBuf::from("/var/cache"));
+    }
 
     #[test]
     fn test_repo_folder_name_model_with_org() {
