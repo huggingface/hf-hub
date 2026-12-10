@@ -2669,7 +2669,8 @@ async fn test_interop_rust_reads_python_shared_blob() {
     let Some(venv_dir) = setup_python_venv() else { return };
     let python = python_bin(venv_dir);
     let base_dir = tempfile::tempdir().unwrap();
-    let cache_dir = base_dir.path().join("cache");
+    // Python returns paths under the resolved cache dir (`/private/var/...` on macOS).
+    let cache_dir = std::fs::canonicalize(base_dir.path()).unwrap().join("cache");
     std::fs::create_dir_all(&cache_dir).unwrap();
     let client = api_with_cache(&cache_dir);
     let (owner, name) = SHARED_XET_REPOS[0];
