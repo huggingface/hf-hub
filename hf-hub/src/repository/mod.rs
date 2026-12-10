@@ -530,6 +530,8 @@ pub struct ModelInfo {
     pub safetensors: Option<SafeTensorsInfo>,
     /// Security-scan summary for the repo.
     pub security_repo_status: Option<serde_json::Value>,
+    /// Hash algorithm of the repo's Git object ids, `None` when the Hub omits it.
+    pub hash_algorithm: Option<GitHashAlgorithm>,
     /// Git commit SHA at the revision the response describes.
     pub sha: Option<String>,
     /// Files in the repo. Only populated when file metadata is requested; otherwise only `rfilename`
@@ -565,6 +567,8 @@ pub struct DatasetInfo {
     pub internal_id: Option<String>,
     /// Owner of the repo (the part before `/` in `id`).
     pub author: Option<String>,
+    /// Hash algorithm of the repo's Git object ids, `None` when the Hub omits it.
+    pub hash_algorithm: Option<GitHashAlgorithm>,
     /// Git commit SHA at the revision the response describes.
     pub sha: Option<String>,
     /// Whether the repo is private.
@@ -621,6 +625,8 @@ pub struct SpaceInfo {
     pub internal_id: Option<String>,
     /// Owner of the repo (the part before `/` in `id`).
     pub author: Option<String>,
+    /// Hash algorithm of the repo's Git object ids, `None` when the Hub omits it.
+    pub hash_algorithm: Option<GitHashAlgorithm>,
     /// Git commit SHA at the revision the response describes.
     pub sha: Option<String>,
     /// Whether the repo is private.
@@ -687,6 +693,8 @@ pub struct KernelInfo {
     pub internal_id: Option<String>,
     /// Owner of the repo (the part before `/` in `id`).
     pub author: Option<String>,
+    /// Hash algorithm of the repo's Git object ids, `None` when the Hub omits it.
+    pub hash_algorithm: Option<GitHashAlgorithm>,
     /// Git commit SHA at the revision the response describes.
     pub sha: Option<String>,
     /// Whether the repo is private.
@@ -776,6 +784,16 @@ impl RepoInfo {
             Self::Dataset(info) => info.sha.as_deref(),
             Self::Space(info) => info.sha.as_deref(),
             Self::Kernel(info) => info.sha.as_deref(),
+        }
+    }
+
+    /// Hash algorithm of the repo's Git object ids, when the Hub reports a known one.
+    pub fn hash_algorithm(&self) -> Option<GitHashAlgorithm> {
+        match self {
+            Self::Model(info) => info.hash_algorithm,
+            Self::Dataset(info) => info.hash_algorithm,
+            Self::Space(info) => info.hash_algorithm,
+            Self::Kernel(info) => info.hash_algorithm,
         }
     }
 
@@ -2256,6 +2274,30 @@ mod tests {
         SafeTensorsInfo, SpaceInfo, TransformersInfo, split_repo_id,
     };
     use crate::client::HFClient;
+
+    #[test]
+    fn hash_algorithm_from_repo_info() {
+        use super::{GitHashAlgorithm, RepoInfo};
+        for (value, expected) in [
+            (Some("sha256"), Some(GitHashAlgorithm::Sha256)),
+            (Some("sha1"), Some(GitHashAlgorithm::Sha1)),
+            (None, None),
+        ] {
+            let mut body = serde_json::json!({"id": "acme/thing"});
+            if let Some(value) = value {
+                body["hashAlgorithm"] = value.into();
+            }
+            let infos = [
+                RepoInfo::Model(Box::new(serde_json::from_value(body.clone()).unwrap())),
+                RepoInfo::Dataset(serde_json::from_value(body.clone()).unwrap()),
+                RepoInfo::Space(serde_json::from_value(body.clone()).unwrap()),
+                RepoInfo::Kernel(serde_json::from_value(body).unwrap()),
+            ];
+            for info in infos {
+                assert_eq!(info.hash_algorithm(), expected, "{value:?}");
+            }
+        }
+    }
 
     fn sample_repo_info(kind: super::RepoTypeAny) -> super::RepoInfo {
         let body = serde_json::json!({
