@@ -802,12 +802,13 @@ mod tests {
     #[tokio::test]
     async fn test_scan_broken_pointer_warns() {
         let dir = tempfile::tempdir().unwrap();
-        let snap = dir.path().join("models--org--repo/snapshots/abc123");
+        let cache = std::fs::canonicalize(dir.path()).unwrap();
+        let snap = cache.join("models--org--repo/snapshots/abc123");
         std::fs::create_dir_all(&snap).unwrap();
         let pointer = snap.join("model.bin");
         std::os::unix::fs::symlink("../../blobs/missing", &pointer).unwrap();
 
-        let result = scan_cache_dir(dir.path()).await.unwrap();
+        let result = scan_cache_dir(&cache).await.unwrap();
 
         assert!(result.repos[0].revisions[0].files.is_empty());
         assert!(matches!(
