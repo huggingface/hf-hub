@@ -1713,6 +1713,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sha256_revision_resolves_from_cache_without_ref_file() {
+        let endpoint = start_metadata_server(Arc::new(AtomicUsize::new(0))).await;
+        let revision = "ab12".repeat(16);
+
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot = cache::snapshot_path(dir.path(), "models--owner--repo", &revision, "model.bin");
+        std::fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
+        std::fs::write(&snapshot, b"sha256 repo").unwrap();
+
+        let client = HFClientBuilder::new().endpoint(endpoint).cache_dir(dir.path()).build().unwrap();
+        for local_files_only in [false, true] {
+            let path = client
+                .model("owner", "repo")
+                .download_file()
+                .filename("model.bin")
+                .revision(revision.as_str())
+                .local_files_only(local_files_only)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(path, snapshot);
+        }
+
+        assert!(!cache::ref_path(dir.path(), "models--owner--repo", &revision).exists());
+    }
+
+    #[tokio::test]
     async fn concurrent_cache_downloads_recheck_after_lock() {
         let get_count = Arc::new(AtomicUsize::new(0));
         let endpoint = start_metadata_server(Arc::clone(&get_count)).await;

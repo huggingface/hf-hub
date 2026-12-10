@@ -51,6 +51,29 @@ use crate::client::HFClient;
 use crate::error::{HFError, HFResult};
 use crate::{constants, retry};
 
+/// Hash algorithm of a repository's Git object ids, as in Git's `extensions.objectFormat`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum GitHashAlgorithm {
+    /// SHA-1 object ids (40 hex characters).
+    Sha1,
+    /// SHA-256 object ids (64 hex characters).
+    Sha256,
+}
+
+impl GitHashAlgorithm {
+    /// Algorithm that produced the full lowercase hex Git object id `id`, `None` when `id` is not one.
+    pub(crate) fn from_object_id(id: &str) -> Option<Self> {
+        let algorithm = match id.len() {
+            40 => Self::Sha1,
+            64 => Self::Sha256,
+            _ => return None,
+        };
+        id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')).then_some(algorithm)
+    }
+}
+
 /// Access-gating mode for a repository.
 ///
 /// Controls whether users must request access and how requests are approved.
@@ -468,6 +491,8 @@ pub struct ModelInfo {
     pub gated: Option<GatedApprovalMode>,
     /// GGUF-specific metadata, when the repo contains GGUF files.
     pub gguf: Option<serde_json::Value>,
+    /// Hash algorithm of the repo's Git object ids, `None` when the Hub omits it.
+    pub hash_algorithm: Option<GitHashAlgorithm>,
     /// Inference-providers status. Currently, `Some("warm")` when the model is served by at least
     /// one provider, `None` otherwise.
     pub inference: Option<String>,
@@ -536,6 +561,8 @@ pub struct DatasetInfo {
     pub internal_id: Option<String>,
     /// Owner of the repo (the part before `/` in `id`).
     pub author: Option<String>,
+    /// Hash algorithm of the repo's Git object ids, `None` when the Hub omits it.
+    pub hash_algorithm: Option<GitHashAlgorithm>,
     /// Git commit SHA at the revision the response describes.
     pub sha: Option<String>,
     /// Whether the repo is private.
@@ -592,6 +619,8 @@ pub struct SpaceInfo {
     pub internal_id: Option<String>,
     /// Owner of the repo (the part before `/` in `id`).
     pub author: Option<String>,
+    /// Hash algorithm of the repo's Git object ids, `None` when the Hub omits it.
+    pub hash_algorithm: Option<GitHashAlgorithm>,
     /// Git commit SHA at the revision the response describes.
     pub sha: Option<String>,
     /// Whether the repo is private.
@@ -658,6 +687,8 @@ pub struct KernelInfo {
     pub internal_id: Option<String>,
     /// Owner of the repo (the part before `/` in `id`).
     pub author: Option<String>,
+    /// Hash algorithm of the repo's Git object ids, `None` when the Hub omits it.
+    pub hash_algorithm: Option<GitHashAlgorithm>,
     /// Git commit SHA at the revision the response describes.
     pub sha: Option<String>,
     /// Whether the repo is private.
@@ -747,6 +778,16 @@ impl RepoInfo {
             Self::Dataset(info) => info.sha.as_deref(),
             Self::Space(info) => info.sha.as_deref(),
             Self::Kernel(info) => info.sha.as_deref(),
+        }
+    }
+
+    /// Hash algorithm of the repo's Git object ids, `None` when the Hub omits it.
+    pub fn hash_algorithm(&self) -> Option<GitHashAlgorithm> {
+        match self {
+            Self::Model(info) => info.hash_algorithm,
+            Self::Dataset(info) => info.hash_algorithm,
+            Self::Space(info) => info.hash_algorithm,
+            Self::Kernel(info) => info.hash_algorithm,
         }
     }
 
@@ -2222,11 +2263,43 @@ mod tests {
     use futures::StreamExt;
 
     use super::{
-        CardData, DatasetInfo, EvalResultEntry, GatedApprovalMode, HFRepository, InferenceProviderMapping, KernelInfo,
-        ModelCardData, ModelInfo, RepoType, RepoTypeDataset, RepoTypeKernel, RepoTypeModel, RepoTypeSpace,
-        SafeTensorsInfo, SpaceInfo, TransformersInfo, split_repo_id,
+        CardData, DatasetInfo, EvalResultEntry, GatedApprovalMode, GitHashAlgorithm, HFRepository,
+        InferenceProviderMapping, KernelInfo, ModelCardData, ModelInfo, RepoInfo, RepoType, RepoTypeDataset,
+        RepoTypeKernel, RepoTypeModel, RepoTypeSpace, SafeTensorsInfo, SpaceInfo, TransformersInfo, split_repo_id,
     };
     use crate::client::HFClient;
+
+    #[test]
+    fn from_object_id_reads_the_algorithm_from_lowercase_hex_ids() {
+        assert_eq!(GitHashAlgorithm::from_object_id(&"ab".repeat(20)), Some(GitHashAlgorithm::Sha1));
+        assert_eq!(GitHashAlgorithm::from_object_id(&"ab".repeat(32)), Some(GitHashAlgorithm::Sha256));
+        for id in ["main".to_string(), "ab".repeat(21), "AB".repeat(20), "zz".repeat(32)] {
+            assert_eq!(GitHashAlgorithm::from_object_id(&id), None, "{id}");
+        }
+    }
+
+    #[test]
+    fn hash_algorithm_from_repo_info() {
+        for (value, expected) in [
+            (Some("sha256"), Some(GitHashAlgorithm::Sha256)),
+            (Some("sha1"), Some(GitHashAlgorithm::Sha1)),
+            (None, None),
+        ] {
+            let mut body = serde_json::json!({"id": "acme/thing"});
+            if let Some(value) = value {
+                body["hashAlgorithm"] = value.into();
+            }
+            let infos = [
+                RepoInfo::Model(Box::new(serde_json::from_value(body.clone()).unwrap())),
+                RepoInfo::Dataset(serde_json::from_value(body.clone()).unwrap()),
+                RepoInfo::Space(serde_json::from_value(body.clone()).unwrap()),
+                RepoInfo::Kernel(serde_json::from_value(body).unwrap()),
+            ];
+            for info in infos {
+                assert_eq!(info.hash_algorithm(), expected, "{value:?}");
+            }
+        }
+    }
 
     fn sample_repo_info(kind: super::RepoTypeAny) -> super::RepoInfo {
         let body = serde_json::json!({

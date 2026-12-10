@@ -27,13 +27,13 @@ use xet::xet_session::XetFileInfo;
 
 use super::walk::compile_patterns;
 use super::{
-    CreateCommitParams, PreuploadFileInfo, UploadOperationsParams, git_blob_sha1, prepare_sample, uploaded_gitignore,
+    CreateCommitParams, PreuploadFileInfo, UploadOperationsParams, git_blob_id, prepare_sample, uploaded_gitignore,
 };
 use crate::constants;
 use crate::error::{HFError, HFResult, NotFoundContext};
 use crate::progress::{EmitEvent, Progress, ProgressEvent, ProgressHandler, UploadEvent};
 use crate::repository::{
-    AddSource, CommitInfo, CommitOperation, HFRepository, RepoTreeEntry, RepoType, UploadOperation,
+    AddSource, CommitInfo, CommitOperation, GitHashAlgorithm, HFRepository, RepoTreeEntry, RepoType, UploadOperation,
 };
 use crate::retry::RetryConfig;
 
@@ -53,7 +53,7 @@ const FORBIDDEN_FOLDERS: [&str; 2] = [".git", ".cache"];
 /// landed. `huggingface_hub` behaves the same in both cases.
 const COMMIT_RETRY_BASE_DELAY: Duration = Duration::from_millis(500);
 const COMMIT_RETRY_MAX_DELAY: Duration = Duration::from_secs(8);
-/// Files of a preupload chunk read at once, for its preupload sample or its git blob sha1.
+/// Files of a preupload chunk read at once, for its preupload sample or its git blob id.
 const SOURCE_READ_CONCURRENCY: usize = 8;
 /// Files-per-commit ladder; grows after fast full commits, shrinks after slow or failed ones.
 const COMMIT_SIZE_SCALE: [usize; 10] = [20, 50, 75, 100, 125, 200, 250, 400, 600, 1000];
@@ -734,7 +734,8 @@ impl<T: RepoType> HFRepository<T> {
                     let lfs = size > 0 && info.upload_mode == "lfs";
                     if !lfs
                         && let Some(remote_oid) = info.oid.as_deref()
-                        && remote_oid == git_blob_sha1(&operation.source, size).await?
+                        && let Some(algorithm) = GitHashAlgorithm::from_object_id(remote_oid)
+                        && remote_oid == git_blob_id(&operation.source, size, algorithm).await?
                     {
                         tracing::debug!(path = operation.path_in_repo.as_str(), "skipping unchanged file");
                         return Ok(Err(Skipped::Unchanged));
@@ -2571,7 +2572,7 @@ mod tests {
 
     #[tokio::test]
     async fn unchanged_and_ignored_files_are_not_committed() {
-        let remote_x = super::super::git_blob_sha1(&AddSource::bytes(b"x".as_slice()), 1)
+        let remote_x = super::super::git_blob_id(&AddSource::bytes(b"x".as_slice()), 1, GitHashAlgorithm::Sha1)
             .await
             .unwrap();
         let hub = HubConfig {
@@ -2588,8 +2589,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sha256_remote_oid_marks_regular_file_unchanged() {
+        let remote_x = super::super::git_blob_id(&AddSource::bytes(b"x".as_slice()), 1, GitHashAlgorithm::Sha256)
+            .await
+            .unwrap();
+        let hub = HubConfig {
+            remote_oids: HashMap::from([
+                ("f0.txt".to_string(), remote_x),
+                ("f1.txt".to_string(), "0".repeat(64)),
+                ("f2.txt".to_string(), "not-an-oid".to_string()),
+            ]),
+            ..HubConfig::default()
+        };
+        let (result, _, commit_bodies) =
+            run_upload(file_names(0..3), INITIAL_COMMIT_SIZE_INDEX, hub, upload_params()).await;
+        result.unwrap();
+        let bodies = commit_bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(entry_paths(&bodies[0], "file"), ["f1.txt", "f2.txt"]);
+    }
+
+    #[tokio::test]
     async fn fully_unchanged_upload_makes_no_commit_and_opens_no_pr() {
-        let remote_x = super::super::git_blob_sha1(&AddSource::bytes(b"x".as_slice()), 1)
+        let remote_x = super::super::git_blob_id(&AddSource::bytes(b"x".as_slice()), 1, GitHashAlgorithm::Sha1)
             .await
             .unwrap();
         let hub = HubConfig {

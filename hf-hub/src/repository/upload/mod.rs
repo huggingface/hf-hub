@@ -31,6 +31,8 @@ use futures::stream::StreamExt;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
+#[cfg(not(target_family = "wasm"))]
+use super::GitHashAlgorithm;
 use super::{AddSource, CommitInfo, CommitOperation, HFRepository, RepoTreeEntry, RepoType};
 use crate::client::encode_ref;
 use crate::error::{HFError, HFResult};
@@ -547,7 +549,7 @@ impl<T: RepoType> HFRepository<T> {
 struct PreuploadFileInfo {
     path: String,
     upload_mode: String,
-    /// Current remote oid: the sha256 for LFS files, the git blob sha1 otherwise. Absent for new files.
+    /// Current remote oid: the sha256 for LFS files, the git blob id otherwise. Absent for new files.
     #[serde(default)]
     oid: Option<String>,
     /// Whether the Hub ignores this path (e.g., `.gitignore` rules), in which case it is not committed.
@@ -742,10 +744,18 @@ async fn prepare_sample(source: &AddSource) -> HFResult<(u64, Vec<u8>)> {
     }
 }
 
-/// Git blob SHA-1 of a source (`sha1("blob {size}\0" + content)`), the oid the Hub reports for regular files.
+/// Git blob id of a source (`hash("blob {size}\0" + content)`), the oid the Hub reports for regular files.
 #[cfg(not(target_family = "wasm"))]
-async fn git_blob_sha1(source: &AddSource, size: u64) -> HFResult<String> {
-    let mut hasher = Sha1::new();
+async fn git_blob_id(source: &AddSource, size: u64, algorithm: GitHashAlgorithm) -> HFResult<String> {
+    match algorithm {
+        GitHashAlgorithm::Sha1 => hash_git_blob::<Sha1>(source, size).await,
+        GitHashAlgorithm::Sha256 => hash_git_blob::<Sha256>(source, size).await,
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn hash_git_blob<D: Digest + Send + 'static>(source: &AddSource, size: u64) -> HFResult<String> {
+    let mut hasher = D::new();
     hasher.update(format!("blob {size}\0").as_bytes());
     match source {
         AddSource::Bytes(bytes) => hasher.update(bytes),
@@ -778,6 +788,8 @@ async fn git_blob_sha1(source: &AddSource, size: u64) -> HFResult<String> {
 mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+    use super::GitHashAlgorithm::{Sha1, Sha256};
+
     #[tokio::test]
     async fn inline_entry_round_trips() {
         let mut body = b"header\n".to_vec();
@@ -798,13 +810,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn git_blob_sha1_matches_git_hash_object() {
-        for (content, expected) in [
-            (b"x".as_slice(), "c1b0730e0133447badcfd47fd144e254807b06e1"),
-            (b"".as_slice(), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"),
+    async fn git_blob_id_matches_git_hash_object() {
+        for (algorithm, content, expected) in [
+            (Sha1, b"x".as_slice(), "c1b0730e0133447badcfd47fd144e254807b06e1"),
+            (Sha1, b"".as_slice(), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"),
+            (Sha1, b"hello world\n".as_slice(), "3b18e512dba79e4c8300dd08aeb37f8e728b8dad"),
+            (Sha256, b"x".as_slice(), "4b6cea43da6e13c24f191bcb97b51a58781d1ccdd8281d96291a2582f5177b78"),
+            (Sha256, b"".as_slice(), "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813"),
+            (
+                Sha256,
+                b"hello world\n".as_slice(),
+                "0bd69098bd9b9cc5934a610ab65da429b525361147faa7b5b922919e9a23143d",
+            ),
         ] {
             let source = super::AddSource::bytes(content);
-            assert_eq!(super::git_blob_sha1(&source, content.len() as u64).await.unwrap(), expected);
+            assert_eq!(super::git_blob_id(&source, content.len() as u64, algorithm).await.unwrap(), expected);
         }
     }
 
@@ -818,7 +838,7 @@ mod tests {
         assert!(names_missing(super::read_source_bytes(&source).await.unwrap_err()));
         assert!(names_missing(super::prepare_source(&source).await.unwrap_err()));
         assert!(names_missing(super::prepare_sample(&source).await.unwrap_err()));
-        assert!(names_missing(super::git_blob_sha1(&source, 0).await.unwrap_err()));
+        assert!(names_missing(super::git_blob_id(&source, 0, super::GitHashAlgorithm::Sha1).await.unwrap_err()));
     }
 
     #[tokio::test]
