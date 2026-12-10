@@ -74,11 +74,6 @@ impl GitHashAlgorithm {
     }
 }
 
-/// Whether `id` is a full hex Git object id, SHA-1 or SHA-256.
-pub(crate) fn is_object_id(id: &str) -> bool {
-    GitHashAlgorithm::from_object_id(id).is_some()
-}
-
 /// Access-gating mode for a repository.
 ///
 /// Controls whether users must request access and how requests are approved.

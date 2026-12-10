@@ -16,7 +16,7 @@ use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio_util::io::StreamReader;
 
-use super::is_object_id;
+use super::GitHashAlgorithm;
 
 /// Errors produced while parsing raw diff lines into [`HFFileDiff`] values.
 ///
@@ -163,7 +163,10 @@ fn parse_hf_diff_line(line: &str) -> Result<HFFileDiff, HFDiffParseError> {
     // Object ids are 40 hex chars on SHA-1 repos and 64 on SHA-256, each followed by `... `
     let (old_blob_id, line) = line.split_once("... ").ok_or_else(fmt_err)?;
     let (new_blob_id, line) = line.split_once("... ").ok_or_else(fmt_err)?;
-    if !is_object_id(old_blob_id) || !is_object_id(new_blob_id) || old_blob_id.len() != new_blob_id.len() {
+    if GitHashAlgorithm::from_object_id(old_blob_id).is_none()
+        || GitHashAlgorithm::from_object_id(new_blob_id).is_none()
+        || old_blob_id.len() != new_blob_id.len()
+    {
         return Err(fmt_err());
     }
     let status = line.chars().next().ok_or_else(fmt_err)?.into();

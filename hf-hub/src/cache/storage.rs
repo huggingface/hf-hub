@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use super::{CacheScanWarning, CachedFileInfo, CachedRepoInfo, CachedRevisionInfo, HFCacheInfo};
-use crate::repository::is_object_id;
+use crate::repository::GitHashAlgorithm;
 
 pub(crate) struct CacheLock {
     _file: File,
@@ -118,7 +118,7 @@ fn create_pointer_without_symlink(
 }
 
 pub(crate) fn is_commit_hash(revision: &str) -> bool {
-    is_object_id(revision)
+    GitHashAlgorithm::from_object_id(revision).is_some()
 }
 
 /// Build the folder name for the cache layout: `<plural>--<owner>--<name>`.
