@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::TryStreamExt;
-use hf_hub::buckets::BucketTreeEntry;
 use hf_hub::buckets::sync::{BucketSyncAction, BucketSyncDirection};
+use hf_hub::buckets::{BucketTreeEntry, BucketUpload};
 use hf_hub::{HFBucket, HFClient, HFClientBuilder};
 use integration_tests::test_utils::*;
 use rand::RngExt;
@@ -217,12 +217,10 @@ async fn test_sync_upload_skip_identical() {
         .await
         .unwrap();
 
-    // Second sync: file should be skipped (same size, ignore_times to avoid mtime issues)
     let plan = bucket
         .sync()
         .local_path(local_dir.path().to_path_buf())
         .direction(BucketSyncDirection::Upload)
-        .ignore_times(true)
         .verbose(true)
         .send()
         .await
@@ -230,9 +228,49 @@ async fn test_sync_upload_skip_identical() {
 
     assert_eq!(plan.uploads(), 0);
     assert_eq!(plan.skips(), 1);
-    assert_eq!(plan.operations[0].reason, "same size");
+    assert_eq!(plan.operations[0].reason, "identical");
 
     delete_test_bucket(&client, &namespace, &name).await;
+}
+
+#[tokio::test]
+async fn test_upload_files_preserves_mtime() {
+    let Some(client) = api() else { return };
+    if !write_enabled() {
+        return;
+    }
+
+    let suffix = unique_suffix();
+    let (namespace, name) = create_test_bucket(&client, &suffix).await;
+    let bucket = client.bucket(&namespace, &name);
+
+    let local_dir = tempfile::tempdir().unwrap();
+    create_local_files(local_dir.path(), &[("file.txt", b"mtime check")]);
+    let local_path = local_dir.path().join("file.txt");
+    std::fs::File::options()
+        .write(true)
+        .open(&local_path)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_millis(1_700_000_000_123))
+        .unwrap();
+
+    bucket
+        .upload_files()
+        .files(vec![BucketUpload::new(local_path, "file.txt")])
+        .send()
+        .await
+        .unwrap();
+    wait_for_bucket_file(&bucket, "file.txt").await;
+
+    let entries: Vec<BucketTreeEntry> = bucket.list_tree().recursive(true).send().unwrap().try_collect().await.unwrap();
+    let remote_mtime = entries.iter().find_map(|e| match e {
+        BucketTreeEntry::File { path, mtime, .. } if path == "file.txt" => mtime.clone(),
+        _ => None,
+    });
+
+    delete_test_bucket(&client, &namespace, &name).await;
+
+    assert_eq!(remote_mtime.as_deref(), Some("2023-11-14T22:13:20.123Z"));
 }
 
 #[tokio::test]
