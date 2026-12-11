@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use super::{
@@ -48,11 +49,22 @@ pub(crate) async fn write_ref(
     revision: &str,
     commit_hash: &str,
 ) -> crate::error::HFResult<()> {
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let path = ref_path(cache_dir, repo_folder, revision);
+    if std::fs::read_to_string(&path).is_ok_and(|existing| existing.trim() == commit_hash) {
+        return Ok(());
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&path, commit_hash)?;
+    // Replace the ref with a rename so a reader in another process never sees it truncated.
+    let tmp_name = format!("{revision}.{}.{}.tmp", std::process::id(), TMP_COUNTER.fetch_add(1, Ordering::Relaxed));
+    let tmp_path = ref_path(cache_dir, repo_folder, &tmp_name);
+    std::fs::write(&tmp_path, commit_hash)
+        .and_then(|()| std::fs::rename(&tmp_path, &path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp_path);
+        })?;
     Ok(())
 }
 
@@ -63,7 +75,7 @@ pub(crate) async fn read_ref(
 ) -> crate::error::HFResult<Option<String>> {
     let path = ref_path(cache_dir, repo_folder, revision);
     match std::fs::read_to_string(&path) {
-        Ok(content) => Ok(Some(content.trim().to_string())),
+        Ok(content) => Ok(Some(content.trim().to_string()).filter(|commit_hash| !commit_hash.is_empty())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
@@ -458,6 +470,8 @@ fn scan_cache_dir_blocking(cache_dir: &Path) -> HFResult<HFCacheInfo> {
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::SystemTime;
 
     use super::{
         acquire_lock, blob_path, create_pointer_symlink, create_pointer_without_symlink, is_commit_hash, lock_path,
@@ -569,6 +583,74 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let hash = read_ref(dir.path(), "models--gpt2", "main").await.unwrap();
         assert_eq!(hash, None);
+    }
+
+    #[tokio::test]
+    async fn test_read_ref_empty_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = ref_path(dir.path(), "models--gpt2", "main");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, " \n").unwrap();
+        assert_eq!(read_ref(dir.path(), "models--gpt2", "main").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn test_write_ref_skips_unchanged_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = ref_path(dir.path(), "models--gpt2", "main");
+        let modified = || std::fs::metadata(&path).unwrap().modified().unwrap();
+        write_ref(dir.path(), "models--gpt2", "main", "abc123def456abc123def456abc123def456abcd")
+            .await
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+
+        write_ref(dir.path(), "models--gpt2", "main", "abc123def456abc123def456abc123def456abcd")
+            .await
+            .unwrap();
+        assert_eq!(modified(), SystemTime::UNIX_EPOCH);
+
+        write_ref(dir.path(), "models--gpt2", "main", "0123456789012345678901234567890123456789")
+            .await
+            .unwrap();
+        assert_ne!(modified(), SystemTime::UNIX_EPOCH);
+        assert_eq!(
+            read_ref(dir.path(), "models--gpt2", "main").await.unwrap().as_deref(),
+            Some("0123456789012345678901234567890123456789")
+        );
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn test_read_ref_concurrent_with_write_ref() {
+        let commits = [
+            "abc123def456abc123def456abc123def456abcd",
+            "0123456789012345678901234567890123456789",
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path();
+        futures::executor::block_on(write_ref(cache, "models--gpt2", "main", commits[0])).unwrap();
+        let writing = AtomicBool::new(true);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    while writing.load(Ordering::Relaxed) {
+                        let hash = futures::executor::block_on(read_ref(cache, "models--gpt2", "main")).unwrap();
+                        assert!(matches!(hash.as_deref(), Some(commit) if commits.contains(&commit)), "read {hash:?}");
+                    }
+                });
+            }
+            let written =
+                commits.iter().cycle().take(2000).try_for_each(|commit| {
+                    futures::executor::block_on(write_ref(cache, "models--gpt2", "main", commit))
+                });
+            writing.store(false, Ordering::Relaxed);
+            written.unwrap();
+        });
     }
 
     #[cfg(not(windows))]
