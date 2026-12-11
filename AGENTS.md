@@ -212,6 +212,8 @@ hf-hub/
 │   │   │   └── sync.rs             # BucketSync* types, HFBucket::sync — plan computation and execution
 │   │   └── cache/
 │   │       ├── mod.rs              # CachedFileInfo/CachedRepoInfo/HFCacheInfo + scan_cache API
+│   │       ├── delete.rs           # DeleteCacheStrategy, HFCacheInfo::delete_revisions/delete_files
+│   │       ├── shared_blobs.rs     # private: read/sweep Python's shared-blob store (<cache>/blobs/)
 │   │       └── storage.rs          # pub(crate) on-disk plumbing: scan, locking, ref read/write, symlinks
 │   ├── tests/
 │   │   └── future_size.rs          # Regression tests: heavyweight builder send() futures stay boxed/small
