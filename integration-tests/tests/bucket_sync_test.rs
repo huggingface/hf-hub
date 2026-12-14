@@ -272,9 +272,10 @@ async fn test_upload_files_preserves_mtime() {
     delete_test_bucket(&client, &namespace, &name).await;
 
     let remote_mtime_ms = remote_mtime.map(|mtime| {
-        chrono::DateTime::parse_from_rfc3339(&mtime)
+        mtime
+            .parse::<jiff::Timestamp>()
             .unwrap_or_else(|e| panic!("remote mtime {mtime:?} is not RFC 3339: {e}"))
-            .timestamp_millis()
+            .as_millisecond()
     });
     assert_eq!(remote_mtime_ms, Some(1_700_000_000_123));
 }
