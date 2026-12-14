@@ -216,6 +216,7 @@ async fn test_sync_upload_skip_identical() {
         .send()
         .await
         .unwrap();
+    wait_for_bucket_file(&bucket, "file.txt").await;
 
     let plan = bucket
         .sync()
@@ -270,7 +271,12 @@ async fn test_upload_files_preserves_mtime() {
 
     delete_test_bucket(&client, &namespace, &name).await;
 
-    assert_eq!(remote_mtime.as_deref(), Some("2023-11-14T22:13:20.123Z"));
+    let remote_mtime_ms = remote_mtime.map(|mtime| {
+        chrono::DateTime::parse_from_rfc3339(&mtime)
+            .unwrap_or_else(|e| panic!("remote mtime {mtime:?} is not RFC 3339: {e}"))
+            .timestamp_millis()
+    });
+    assert_eq!(remote_mtime_ms, Some(1_700_000_000_123));
 }
 
 #[tokio::test]

@@ -907,7 +907,7 @@ impl BucketUpload {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn file_mtime_ms(metadata: &std::fs::Metadata) -> Option<u64> {
+pub(crate) fn file_mtime_ms(metadata: &std::fs::Metadata) -> Option<u64> {
     metadata
         .modified()
         .ok()

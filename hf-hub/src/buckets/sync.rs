@@ -18,13 +18,12 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 use bon::bon;
 use futures::StreamExt;
 use globset::{Glob, GlobMatcher};
 
-use crate::buckets::{BucketTreeEntry, BucketUpload, HFBucket};
+use crate::buckets::{BucketTreeEntry, BucketUpload, HFBucket, file_mtime_ms};
 use crate::error::{HFError, HFResult};
 use crate::progress::{DownloadEvent, EmitEvent, Progress};
 
@@ -214,12 +213,7 @@ fn list_local_files_blocking(root: &Path) -> HFResult<HashMap<String, (u64, f64)
                     .join("/");
                 let metadata = std::fs::metadata(&path)?;
                 let size = metadata.len();
-                let mtime_ms = metadata
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis() as f64)
-                    .unwrap_or(0.0);
+                let mtime_ms = file_mtime_ms(&metadata).map(|ms| ms as f64).unwrap_or(0.0);
                 result.insert(rel_str, (size, mtime_ms));
             }
         }
