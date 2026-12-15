@@ -491,7 +491,7 @@ pub struct ModelInfo {
     pub gated: Option<GatedApprovalMode>,
     /// GGUF-specific metadata, when the repo contains GGUF files.
     pub gguf: Option<serde_json::Value>,
-    /// Hash algorithm of the repo's Git object ids, `None` when the Hub omits it.
+    /// Hash algorithm of the repo's Git object ids, `None` when `expand` is set without `"hashAlgorithm"`.
     pub hash_algorithm: Option<GitHashAlgorithm>,
     /// Inference-providers status. Currently, `Some("warm")` when the model is served by at least
     /// one provider, `None` otherwise.
@@ -561,7 +561,7 @@ pub struct DatasetInfo {
     pub internal_id: Option<String>,
     /// Owner of the repo (the part before `/` in `id`).
     pub author: Option<String>,
-    /// Hash algorithm of the repo's Git object ids, `None` when the Hub omits it.
+    /// Hash algorithm of the repo's Git object ids, `None` when `expand` is set without `"hashAlgorithm"`.
     pub hash_algorithm: Option<GitHashAlgorithm>,
     /// Git commit SHA at the revision the response describes.
     pub sha: Option<String>,
@@ -619,7 +619,7 @@ pub struct SpaceInfo {
     pub internal_id: Option<String>,
     /// Owner of the repo (the part before `/` in `id`).
     pub author: Option<String>,
-    /// Hash algorithm of the repo's Git object ids, `None` when the Hub omits it.
+    /// Hash algorithm of the repo's Git object ids, `None` when `expand` is set without `"hashAlgorithm"`.
     pub hash_algorithm: Option<GitHashAlgorithm>,
     /// Git commit SHA at the revision the response describes.
     pub sha: Option<String>,
@@ -687,7 +687,7 @@ pub struct KernelInfo {
     pub internal_id: Option<String>,
     /// Owner of the repo (the part before `/` in `id`).
     pub author: Option<String>,
-    /// Hash algorithm of the repo's Git object ids, `None` when the Hub omits it.
+    /// Hash algorithm of the repo's Git object ids, `None` when `expand` is set without `"hashAlgorithm"`.
     pub hash_algorithm: Option<GitHashAlgorithm>,
     /// Git commit SHA at the revision the response describes.
     pub sha: Option<String>,
@@ -781,7 +781,7 @@ impl RepoInfo {
         }
     }
 
-    /// Hash algorithm of the repo's Git object ids, `None` when the Hub omits it.
+    /// Hash algorithm of the repo's Git object ids, `None` when `expand` is set without `"hashAlgorithm"`.
     pub fn hash_algorithm(&self) -> Option<GitHashAlgorithm> {
         match self {
             Self::Model(info) => info.hash_algorithm,

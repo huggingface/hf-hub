@@ -1714,7 +1714,8 @@ mod tests {
 
     #[tokio::test]
     async fn sha256_revision_resolves_from_cache_without_ref_file() {
-        let endpoint = start_metadata_server(Arc::new(AtomicUsize::new(0))).await;
+        let get_count = Arc::new(AtomicUsize::new(0));
+        let endpoint = start_metadata_server(Arc::clone(&get_count)).await;
         let revision = "ab12".repeat(16);
 
         let dir = tempfile::tempdir().unwrap();
@@ -1737,6 +1738,7 @@ mod tests {
         }
 
         assert!(!cache::ref_path(dir.path(), "models--owner--repo", &revision).exists());
+        assert_eq!(get_count.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]

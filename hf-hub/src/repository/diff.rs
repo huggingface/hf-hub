@@ -163,10 +163,8 @@ fn parse_hf_diff_line(line: &str) -> Result<HFFileDiff, HFDiffParseError> {
     // Object ids are 40 hex chars on SHA-1 repos and 64 on SHA-256, each followed by `... `
     let (old_blob_id, line) = line.split_once("... ").ok_or_else(fmt_err)?;
     let (new_blob_id, line) = line.split_once("... ").ok_or_else(fmt_err)?;
-    if GitHashAlgorithm::from_object_id(old_blob_id).is_none()
-        || GitHashAlgorithm::from_object_id(new_blob_id).is_none()
-        || old_blob_id.len() != new_blob_id.len()
-    {
+    let algorithm = GitHashAlgorithm::from_object_id(old_blob_id);
+    if algorithm.is_none() || algorithm != GitHashAlgorithm::from_object_id(new_blob_id) {
         return Err(fmt_err());
     }
     let status = line.chars().next().ok_or_else(fmt_err)?.into();
@@ -297,6 +295,12 @@ mod tests {
         assert_eq!(d.new_blob_id, "bb7453659ced8100324e1377f9b4388f5740236bb8be1ffb27d2a74940422963");
         assert_eq!(d.file_path, "a.txt");
         assert_eq!(d.new_file_path, None);
+    }
+
+    #[test]
+    fn mixed_length_blob_ids_are_rejected() {
+        let line = format!("T 7\t:000000 100644 {}... {}... A\ta.txt", "0".repeat(40), "b".repeat(64));
+        assert!(parse_hf_diff_line(&line).is_err());
     }
 
     #[test]
