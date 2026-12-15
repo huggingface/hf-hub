@@ -10,6 +10,7 @@ sha2 = "0.11"
 [dev-dependencies]
 futures = "0.3"
 hf-hub = { path = "../hf-hub", features = ["blocking"] }
+jiff = "1"
 rand = "0.10"
 serde_json = "1"
 serial_test = "3"

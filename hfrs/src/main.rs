@@ -219,6 +219,7 @@ fn format_hf_error(err: &HFError) -> String {
         HFError::CacheNotEnabled => {
             "Cache is not enabled. Use --local-dir to specify a download directory.".to_string()
         },
+        HFError::CacheNotFound { cache_dir } => format!("Cache directory not found: {}", cache_dir.display()),
         HFError::CacheLockTimeout { path } => {
             format!("Cache lock timed out: {}. Another process may be using this file.", path.display())
         },

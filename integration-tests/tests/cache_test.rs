@@ -9,9 +9,11 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use futures::StreamExt;
+use hf_hub::cache::{CachedFileInfo, CachedRepoInfo, DeleteCacheStrategy, HFCacheInfo};
 use hf_hub::repository::RepoTreeEntry;
 use hf_hub::{HFClient, HFClientBuilder, HFError};
 use integration_tests::test_utils::*;
+use serde_json::{Value, json};
 use serial_test::serial;
 
 fn api() -> Option<HFClient> {
@@ -952,6 +954,57 @@ async fn test_download_to_local_dir_no_cache() {
         .filter(|e| e.file_name().to_string_lossy().contains("--"))
         .collect();
     assert!(cache_entries.is_empty(), "Cache should have no repo folders when using local_dir");
+}
+
+#[tokio::test]
+async fn test_scan_and_delete_downloaded_cache() {
+    let Some(_) = api() else { return };
+    let cache_dir = tempfile::tempdir().unwrap();
+    let client = api_with_cache(cache_dir.path());
+    let repo = client.model(TEST_MODEL_PARTS.0, TEST_MODEL_PARTS.1);
+    for filename in ["config.json", "tokenizer_config.json"] {
+        repo.download_file().filename(filename).send().await.unwrap();
+    }
+
+    let cache = client.scan_cache().send().await.unwrap();
+    assert!(cache.warnings.is_empty(), "unexpected warnings: {:?}", cache.warnings);
+    let [cached_repo] = cache.repos.as_slice() else {
+        panic!("expected one cached repo, got {:?}", cache.repos);
+    };
+    assert_eq!(cached_repo.repo_id, TEST_MODEL_REPO_ID);
+    let [revision] = cached_repo.revisions.as_slice() else {
+        panic!("expected one cached revision, got {:?}", cached_repo.revisions);
+    };
+    assert_eq!(revision.files.len(), 2);
+    let config = revision.files.iter().find(|file| file.file_name == "config.json").unwrap();
+
+    let strategy = cache.delete_files([config]);
+    assert_eq!(strategy.expected_freed_size, config.size_on_disk);
+    strategy.execute().unwrap();
+    assert!(!config.file_path.exists());
+    assert!(!config.blob_path.exists());
+
+    let cache = client.scan_cache().send().await.unwrap();
+    let [cached_repo] = cache.repos.as_slice() else {
+        panic!("expected one cached repo after file deletion, got {:?}", cache.repos);
+    };
+    let [revision] = cached_repo.revisions.as_slice() else {
+        panic!("expected one cached revision after file deletion, got {:?}", cached_repo.revisions);
+    };
+    let remaining: Vec<&str> = revision.files.iter().map(|file| file.file_name.as_str()).collect();
+    assert_eq!(remaining, ["tokenizer_config.json"]);
+    assert_eq!(cache.size_on_disk, revision.files[0].size_on_disk);
+
+    let repo_path = cached_repo.repo_path.clone();
+    let strategy = cache.delete_revisions([revision.commit_hash.as_str()]);
+    assert_eq!(strategy.repos, [repo_path.clone()].into());
+    assert_eq!(strategy.expected_freed_size, cache.size_on_disk);
+    strategy.execute().unwrap();
+    assert!(!repo_path.exists());
+
+    let cache = client.scan_cache().send().await.unwrap();
+    assert!(cache.repos.is_empty(), "expected empty cache, got {:?}", cache.repos);
+    assert_eq!(cache.size_on_disk, 0);
 }
 
 // =============================================================================
@@ -2035,4 +2088,618 @@ print(json.dumps({{
         python_metrics["size_on_disk"].as_u64().unwrap(),
         "size_on_disk should match between Rust and Python"
     );
+}
+
+// =============================================================================
+// Interop: cache scan and delete (Python scan_cache_dir / DeleteCacheStrategy)
+// =============================================================================
+
+/// Files deduplicated by Python's shared-blob store: both repos hold the same xet payload.
+const SHARED_XET_REPOS: [(&str, &str); 2] = [
+    ("hf-internal-testing", "tiny-random-LlamaForCausalLM"),
+    ("hf-internal-testing", "llama-tokenizer"),
+];
+const SHARED_XET_FILE: &str = "tokenizer.model";
+const UNKNOWN_REVISION: &str = "0000000000000000000000000000000000000000";
+
+/// Runs one command against `huggingface_hub`'s cache manager and prints its JSON result.
+/// Scans and strategies are normalized to the same shape as [`rust_scan_json`] and
+/// [`rust_strategy_json`].
+const PY_CACHE_DRIVER: &str = r#"
+import json
+import os
+import sys
+
+from huggingface_hub import hf_hub_download, scan_cache_dir
+
+CACHE = os.environ["HF_HUB_CACHE"]
+
+
+def scan_json(info):
+    return {
+        "size_on_disk": info.size_on_disk,
+        "warnings": len(info.warnings),
+        "incomplete_files": sorted([str(f.file_path), f.size_on_disk] for f in info.incomplete_files),
+        "repos": sorted(
+            (
+                {
+                    "repo_id": repo.repo_id,
+                    "repo_type": repo.repo_type,
+                    "repo_path": str(repo.repo_path),
+                    "size_on_disk": repo.size_on_disk,
+                    "nb_files": repo.nb_files,
+                    "revisions": sorted(
+                        (
+                            {
+                                "commit_hash": rev.commit_hash,
+                                "refs": sorted(rev.refs),
+                                "snapshot_path": str(rev.snapshot_path),
+                                "size_on_disk": rev.size_on_disk,
+                                "files": sorted(
+                                    (
+                                        {
+                                            "file_name": f.file_name,
+                                            "file_path": str(f.file_path),
+                                            "blob_path": str(f.blob_path),
+                                            "size_on_disk": f.size_on_disk,
+                                        }
+                                        for f in rev.files
+                                    ),
+                                    key=lambda f: f["file_path"],
+                                ),
+                            }
+                            for rev in repo.revisions
+                        ),
+                        key=lambda rev: rev["commit_hash"],
+                    ),
+                }
+                for repo in info.repos
+            ),
+            key=lambda repo: repo["repo_path"],
+        ),
+    }
+
+
+def strategy_json(strategy):
+    out = {"expected_freed_size": strategy.expected_freed_size}
+    for field in ("blobs", "refs", "repos", "snapshots", "files"):
+        out[field] = sorted(str(p) for p in getattr(strategy, field))
+    return out
+
+
+def plan(info, selection):
+    if selection["kind"] == "revisions":
+        return info.delete_revisions(*selection["revisions"])
+    by_path = {str(f.file_path): f for repo in info.repos for rev in repo.revisions for f in rev.files}
+    return info.delete_files(*(by_path[p] for p in selection["files"]))
+
+
+command, arg = sys.argv[1], json.loads(sys.argv[2])
+if command == "scan":
+    result = scan_json(scan_cache_dir(CACHE))
+elif command == "strategy":
+    result = strategy_json(plan(scan_cache_dir(CACHE), arg))
+elif command == "delete":
+    plan(scan_cache_dir(CACHE), arg).execute()
+    result = None
+elif command == "download":
+    result = [
+        hf_hub_download(
+            d["repo_id"],
+            d["filename"],
+            repo_type=d.get("repo_type"),
+            revision=d.get("revision"),
+            local_files_only=d.get("local_files_only", False),
+        )
+        for d in arg
+    ]
+else:
+    raise SystemExit(f"unknown command {command}")
+print(json.dumps(result))
+"#;
+
+fn run_py_cache_driver(python: &Path, cache_dir: &Path, command: &str, arg: &Value) -> Value {
+    let token = resolve_prod_token().expect("HF_TOKEN or HF_PROD_TOKEN required");
+    let output = std::process::Command::new(python)
+        .args(["-c", PY_CACHE_DRIVER, command, &arg.to_string()])
+        .env(HF_HUB_CACHE, cache_dir)
+        .env(HF_TOKEN, token)
+        .env(HF_ENDPOINT, PROD_ENDPOINT)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "Python `{command}` failed.\nstdout: {stdout}\nstderr: {stderr}");
+    let last_line = stdout.lines().last().unwrap_or_default();
+    serde_json::from_str(last_line).unwrap_or_else(|e| panic!("bad JSON from Python `{command}` ({e}): {stdout}"))
+}
+
+fn python_download(python: &Path, cache_dir: &Path, downloads: Value) -> Vec<PathBuf> {
+    let paths = run_py_cache_driver(python, cache_dir, "download", &downloads);
+    paths
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| PathBuf::from(p.as_str().unwrap()))
+        .collect()
+}
+
+fn path_string(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn sorted_by_key(mut values: Vec<Value>, key: &str) -> Vec<Value> {
+    values.sort_by(|a, b| a[key].as_str().cmp(&b[key].as_str()));
+    values
+}
+
+fn rust_scan_json(cache: &HFCacheInfo) -> Value {
+    let repos = cache
+        .repos
+        .iter()
+        .map(|repo| {
+            let revisions = repo
+                .revisions
+                .iter()
+                .map(|revision| {
+                    let files = revision
+                        .files
+                        .iter()
+                        .map(|file| {
+                            json!({
+                                "file_name": file.file_name,
+                                "file_path": path_string(&file.file_path),
+                                "blob_path": path_string(&file.blob_path),
+                                "size_on_disk": file.size_on_disk,
+                            })
+                        })
+                        .collect();
+                    let mut refs = revision.refs.clone();
+                    refs.sort();
+                    json!({
+                        "commit_hash": revision.commit_hash,
+                        "refs": refs,
+                        "snapshot_path": path_string(&revision.snapshot_path),
+                        "size_on_disk": revision.size_on_disk,
+                        "files": sorted_by_key(files, "file_path"),
+                    })
+                })
+                .collect();
+            json!({
+                "repo_id": repo.repo_id,
+                "repo_type": repo.repo_type,
+                "repo_path": path_string(&repo.repo_path),
+                "size_on_disk": repo.size_on_disk,
+                "nb_files": repo.nb_files,
+                "revisions": sorted_by_key(revisions, "commit_hash"),
+            })
+        })
+        .collect();
+    let mut incomplete_files: Vec<(String, u64)> = cache
+        .incomplete_files
+        .iter()
+        .map(|file| (path_string(&file.file_path), file.size_on_disk))
+        .collect();
+    incomplete_files.sort();
+    json!({
+        "size_on_disk": cache.size_on_disk,
+        "warnings": cache.warnings.len(),
+        "incomplete_files": incomplete_files,
+        "repos": sorted_by_key(repos, "repo_path"),
+    })
+}
+
+fn rust_strategy_json(strategy: &DeleteCacheStrategy) -> Value {
+    let paths = |set: &std::collections::BTreeSet<PathBuf>| {
+        let mut paths: Vec<String> = set.iter().map(|p| path_string(p)).collect();
+        paths.sort();
+        paths
+    };
+    json!({
+        "expected_freed_size": strategy.expected_freed_size,
+        "blobs": paths(&strategy.blobs),
+        "refs": paths(&strategy.refs),
+        "repos": paths(&strategy.repos),
+        "snapshots": paths(&strategy.snapshots),
+        "files": paths(&strategy.files),
+    })
+}
+
+fn rust_plan(cache: &HFCacheInfo, selection: &Value) -> DeleteCacheStrategy {
+    let strings = |key: &str| -> Vec<String> {
+        selection[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect()
+    };
+    match selection["kind"].as_str().unwrap() {
+        "revisions" => cache.delete_revisions(strings("revisions")),
+        "files" => {
+            let wanted = strings("files");
+            let files = cache
+                .repos
+                .iter()
+                .flat_map(|repo| &repo.revisions)
+                .flat_map(|revision| &revision.files)
+                .filter(|file| wanted.contains(&path_string(&file.file_path)));
+            cache.delete_files(files)
+        },
+        kind => panic!("unknown selection kind {kind}"),
+    }
+}
+
+fn revisions_selection(revisions: &[&str]) -> Value {
+    json!({ "kind": "revisions", "revisions": revisions })
+}
+
+fn files_selection(files: &[&Path]) -> Value {
+    let files: Vec<String> = files.iter().map(|p| path_string(p)).collect();
+    json!({ "kind": "files", "files": files })
+}
+
+fn cached_repo<'a>(cache: &'a HFCacheInfo, repo_id: &str) -> &'a CachedRepoInfo {
+    cache
+        .repos
+        .iter()
+        .find(|repo| repo.repo_id == repo_id)
+        .unwrap_or_else(|| panic!("{repo_id} not in cache"))
+}
+
+fn cached_file<'a>(cache: &'a HFCacheInfo, repo_id: &str, file_name: &str) -> &'a CachedFileInfo {
+    cached_repo(cache, repo_id)
+        .revisions
+        .iter()
+        .flat_map(|revision| &revision.files)
+        .find(|file| file.file_name == file_name)
+        .unwrap_or_else(|| panic!("{file_name} of {repo_id} not in cache"))
+}
+
+fn revision_hashes(cache: &HFCacheInfo, repo_id: &str) -> Vec<String> {
+    cached_repo(cache, repo_id)
+        .revisions
+        .iter()
+        .map(|revision| revision.commit_hash.clone())
+        .collect()
+}
+
+/// Scans with both libraries and asserts they report the same cache.
+async fn assert_scans_match(client: &HFClient, python: &Path, cache_dir: &Path) -> HFCacheInfo {
+    let cache = client.scan_cache().send().await.unwrap();
+    let rust = rust_scan_json(&cache);
+    let python = run_py_cache_driver(python, cache_dir, "scan", &Value::Null);
+    assert_eq!(
+        rust,
+        python,
+        "Rust and Python scans differ.\nrust: {}\npython: {}",
+        serde_json::to_string_pretty(&rust).unwrap(),
+        serde_json::to_string_pretty(&python).unwrap()
+    );
+    cache
+}
+
+/// Asserts both libraries plan the same deletion for `selection`, and returns Rust's plan.
+fn assert_strategies_match(
+    cache: &HFCacheInfo,
+    python: &Path,
+    cache_dir: &Path,
+    selection: &Value,
+) -> DeleteCacheStrategy {
+    let strategy = rust_plan(cache, selection);
+    let rust = rust_strategy_json(&strategy);
+    let python = run_py_cache_driver(python, cache_dir, "strategy", selection);
+    assert_eq!(rust, python, "delete strategies differ for {selection}");
+    strategy
+}
+
+fn shared_xet_repo_id(index: usize) -> String {
+    let (owner, name) = SHARED_XET_REPOS[index];
+    format!("{owner}/{name}")
+}
+
+/// The store payload a shared-blob symlink resolves to, asserting it lives in Python's store.
+fn shared_store_payload(cache_dir: &Path, blob_path: &Path) -> PathBuf {
+    assert!(
+        std::fs::symlink_metadata(blob_path).unwrap().file_type().is_symlink(),
+        "{} should link into the shared-blob store",
+        blob_path.display()
+    );
+    let payload = std::fs::canonicalize(blob_path).unwrap();
+    let store = std::fs::canonicalize(cache_dir).unwrap().join("blobs");
+    assert!(payload.starts_with(&store), "{} is outside {}", payload.display(), store.display());
+    payload
+}
+
+fn manifest_path(payload: &Path) -> PathBuf {
+    let mut name = payload.file_name().unwrap().to_os_string();
+    name.push(".refs");
+    payload.with_file_name(name)
+}
+
+/// The second-newest commit of the test model, for a revision without a ref.
+async fn older_test_model_commit(client: &HFClient) -> String {
+    let repo = client.model(TEST_MODEL_PARTS.0, TEST_MODEL_PARTS.1);
+    let stream = repo.list_commits().limit(2).send().unwrap();
+    futures::pin_mut!(stream);
+    let mut ids = Vec::new();
+    while let Some(commit) = stream.next().await {
+        ids.push(commit.unwrap().id);
+    }
+    assert_eq!(ids.len(), 2, "{TEST_MODEL_REPO_ID} needs two commits");
+    ids.pop().unwrap()
+}
+
+/// Fills `cache_dir` with both libraries: Rust writes regular blobs (two revisions of the test
+/// model, the test dataset, the first shared-xet repo), Python writes the second shared-xet
+/// repo through its shared-blob store, and an orphaned `.incomplete` download is left behind.
+async fn populate_mixed_cache(client: &HFClient, python: &Path, cache_dir: &Path) -> String {
+    let model = client.model(TEST_MODEL_PARTS.0, TEST_MODEL_PARTS.1);
+    let older = older_test_model_commit(client).await;
+    model.download_file().filename("config.json").send().await.unwrap();
+    model.download_file().filename(".gitattributes").send().await.unwrap();
+    model
+        .download_file()
+        .filename(".gitattributes")
+        .revision(&older)
+        .send()
+        .await
+        .unwrap();
+    client
+        .dataset(TEST_DATASET_PARTS.0, TEST_DATASET_PARTS.1)
+        .download_file()
+        .filename("README.md")
+        .send()
+        .await
+        .unwrap();
+    let (owner, name) = SHARED_XET_REPOS[0];
+    client
+        .model(owner, name)
+        .download_file()
+        .filename(SHARED_XET_FILE)
+        .send()
+        .await
+        .unwrap();
+
+    python_download(python, cache_dir, json!([{ "repo_id": shared_xet_repo_id(1), "filename": SHARED_XET_FILE }]));
+
+    let model_folder = find_repo_folder(cache_dir, TEST_MODEL_CACHE_FRAGMENT);
+    std::fs::write(model_folder.join("blobs").join("deadbeef.incomplete"), b"partial").unwrap();
+    older
+}
+
+#[tokio::test]
+async fn test_interop_scan_matches_python() {
+    let Some(_) = api() else { return };
+    let Some(venv_dir) = setup_python_venv() else { return };
+    let python = python_bin(venv_dir);
+    let base_dir = tempfile::tempdir().unwrap();
+    let cache_dir = base_dir.path().join("cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let client = api_with_cache(&cache_dir);
+
+    populate_mixed_cache(&client, &python, &cache_dir).await;
+
+    let cache = assert_scans_match(&client, &python, &cache_dir).await;
+    assert_eq!(cache.repos.len(), 4);
+    assert_eq!(cache.incomplete_files.len(), 1);
+    assert_eq!(revision_hashes(&cache, TEST_MODEL_REPO_ID).len(), 2);
+    let shared = cached_file(&cache, &shared_xet_repo_id(1), SHARED_XET_FILE);
+    shared_store_payload(&cache_dir, &shared.blob_path);
+}
+
+#[tokio::test]
+async fn test_interop_delete_strategies_match_python() {
+    let Some(_) = api() else { return };
+    let Some(venv_dir) = setup_python_venv() else { return };
+    let python = python_bin(venv_dir);
+    let base_dir = tempfile::tempdir().unwrap();
+    let cache_dir = base_dir.path().join("cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let client = api_with_cache(&cache_dir);
+
+    let older = populate_mixed_cache(&client, &python, &cache_dir).await;
+    let cache = client.scan_cache().send().await.unwrap();
+
+    let model_revisions = revision_hashes(&cache, TEST_MODEL_REPO_ID);
+    let main_revision = model_revisions.iter().find(|hash| **hash != older).unwrap();
+    let shared_revisions = revision_hashes(&cache, &shared_xet_repo_id(1));
+    let dataset_revisions = revision_hashes(&cache, TEST_DATASET_REPO_ID);
+    let selections = [
+        revisions_selection(&[&older]),
+        revisions_selection(&[main_revision, UNKNOWN_REVISION]),
+        revisions_selection(&[&model_revisions[0], &model_revisions[1]]),
+        revisions_selection(&[&shared_revisions[0], &dataset_revisions[0]]),
+        files_selection(&[&cached_file(&cache, TEST_MODEL_REPO_ID, "config.json").file_path]),
+        files_selection(&[&cached_file(&cache, &shared_xet_repo_id(1), SHARED_XET_FILE).file_path]),
+        files_selection(&[
+            &cached_file(&cache, &shared_xet_repo_id(0), SHARED_XET_FILE).file_path,
+            &cached_file(&cache, TEST_DATASET_REPO_ID, "README.md").file_path,
+        ]),
+    ];
+    for selection in &selections {
+        assert_strategies_match(&cache, &python, &cache_dir, selection);
+    }
+}
+
+#[tokio::test]
+async fn test_interop_rust_deletes_python_shared_blobs() {
+    let Some(_) = api() else { return };
+    let Some(venv_dir) = setup_python_venv() else { return };
+    let python = python_bin(venv_dir);
+    let base_dir = tempfile::tempdir().unwrap();
+    let cache_dir = base_dir.path().join("cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let client = api_with_cache(&cache_dir);
+    let [kept_repo, deleted_repo] = [shared_xet_repo_id(0), shared_xet_repo_id(1)];
+
+    python_download(
+        &python,
+        &cache_dir,
+        json!([
+            { "repo_id": kept_repo, "filename": SHARED_XET_FILE },
+            { "repo_id": deleted_repo, "filename": SHARED_XET_FILE },
+        ]),
+    );
+    let cache = assert_scans_match(&client, &python, &cache_dir).await;
+    let payload = shared_store_payload(&cache_dir, &cached_file(&cache, &kept_repo, SHARED_XET_FILE).blob_path);
+    assert_eq!(
+        shared_store_payload(&cache_dir, &cached_file(&cache, &deleted_repo, SHARED_XET_FILE).blob_path),
+        payload,
+        "both repos should share one store payload"
+    );
+    let manifest = manifest_path(&payload);
+    assert!(manifest.is_file(), "missing manifest {}", manifest.display());
+
+    let revisions = revision_hashes(&cache, &deleted_repo);
+    let revisions: Vec<&str> = revisions.iter().map(String::as_str).collect();
+    let strategy = assert_strategies_match(&cache, &python, &cache_dir, &revisions_selection(&revisions));
+    strategy.execute().unwrap();
+    assert!(!cached_repo(&cache, &deleted_repo).repo_path.exists());
+    assert!(payload.is_file(), "payload still linked from {kept_repo} must survive");
+
+    let cache = assert_scans_match(&client, &python, &cache_dir).await;
+    assert_eq!(cache.repos.len(), 1);
+    let [kept_path] = python_download(
+        &python,
+        &cache_dir,
+        json!([{ "repo_id": kept_repo, "filename": SHARED_XET_FILE, "local_files_only": true }]),
+    )
+    .try_into()
+    .unwrap();
+    assert_eq!(std::fs::canonicalize(kept_path).unwrap(), payload);
+
+    let revisions = revision_hashes(&cache, &kept_repo);
+    let revisions: Vec<&str> = revisions.iter().map(String::as_str).collect();
+    let strategy = assert_strategies_match(&cache, &python, &cache_dir, &revisions_selection(&revisions));
+    strategy.execute().unwrap();
+    assert!(!payload.exists(), "unreferenced payload should be swept");
+    assert!(!manifest.exists(), "manifest of a swept payload should be removed");
+
+    let cache = assert_scans_match(&client, &python, &cache_dir).await;
+    assert!(cache.repos.is_empty());
+    assert_eq!(cache.size_on_disk, 0);
+}
+
+#[tokio::test]
+async fn test_interop_rust_delete_files_python_shared_blobs() {
+    let Some(_) = api() else { return };
+    let Some(venv_dir) = setup_python_venv() else { return };
+    let python = python_bin(venv_dir);
+    let base_dir = tempfile::tempdir().unwrap();
+    let cache_dir = base_dir.path().join("cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let client = api_with_cache(&cache_dir);
+    let repo_id = shared_xet_repo_id(1);
+
+    python_download(
+        &python,
+        &cache_dir,
+        json!([
+            { "repo_id": repo_id, "filename": SHARED_XET_FILE },
+            { "repo_id": repo_id, "filename": "tokenizer_config.json" },
+        ]),
+    );
+    let cache = assert_scans_match(&client, &python, &cache_dir).await;
+    let shared = cached_file(&cache, &repo_id, SHARED_XET_FILE);
+    let payload = shared_store_payload(&cache_dir, &shared.blob_path);
+
+    let strategy = assert_strategies_match(&cache, &python, &cache_dir, &files_selection(&[&shared.file_path]));
+    strategy.execute().unwrap();
+    assert!(!shared.file_path.exists());
+    assert!(!shared.blob_path.exists());
+    assert!(!payload.exists(), "unreferenced payload should be swept");
+
+    let cache = assert_scans_match(&client, &python, &cache_dir).await;
+    let remaining: Vec<&str> = cached_repo(&cache, &repo_id).revisions[0]
+        .files
+        .iter()
+        .map(|file| file.file_name.as_str())
+        .collect();
+    assert_eq!(remaining, ["tokenizer_config.json"]);
+}
+
+#[tokio::test]
+async fn test_interop_python_deletes_rust_cache() {
+    let Some(_) = api() else { return };
+    let Some(venv_dir) = setup_python_venv() else { return };
+    let python = python_bin(venv_dir);
+    let base_dir = tempfile::tempdir().unwrap();
+    let cache_dir = base_dir.path().join("cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let client = api_with_cache(&cache_dir);
+    let model = client.model(TEST_MODEL_PARTS.0, TEST_MODEL_PARTS.1);
+
+    let older = older_test_model_commit(&client).await;
+    model.download_file().filename("config.json").send().await.unwrap();
+    model.download_file().filename(".gitattributes").send().await.unwrap();
+    model
+        .download_file()
+        .filename(".gitattributes")
+        .revision(&older)
+        .send()
+        .await
+        .unwrap();
+
+    run_py_cache_driver(&python, &cache_dir, "delete", &revisions_selection(&[&older]));
+    let cache = assert_scans_match(&client, &python, &cache_dir).await;
+    assert!(!revision_hashes(&cache, TEST_MODEL_REPO_ID).contains(&older));
+    let local = |filename: &'static str, revision: Option<String>| {
+        model
+            .download_file()
+            .filename(filename)
+            .maybe_revision(revision)
+            .local_files_only(true)
+            .send()
+    };
+    local(".gitattributes", None).await.unwrap();
+    assert!(local(".gitattributes", Some(older.clone())).await.is_err());
+
+    let config = cached_file(&cache, TEST_MODEL_REPO_ID, "config.json").file_path.clone();
+    run_py_cache_driver(&python, &cache_dir, "delete", &files_selection(&[&config]));
+    let cache = assert_scans_match(&client, &python, &cache_dir).await;
+    assert_eq!(cached_repo(&cache, TEST_MODEL_REPO_ID).nb_files, 1);
+    assert!(local("config.json", None).await.is_err());
+    local(".gitattributes", None).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_interop_rust_reads_python_shared_blob() {
+    let Some(_) = api() else { return };
+    let Some(venv_dir) = setup_python_venv() else { return };
+    let python = python_bin(venv_dir);
+    let base_dir = tempfile::tempdir().unwrap();
+    // Python returns paths under the resolved cache dir (`/private/var/...` on macOS).
+    let cache_dir = std::fs::canonicalize(base_dir.path()).unwrap().join("cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let client = api_with_cache(&cache_dir);
+    let (owner, name) = SHARED_XET_REPOS[0];
+    let repo = client.model(owner, name);
+
+    let [python_path] = python_download(
+        &python,
+        &cache_dir,
+        json!([{ "repo_id": shared_xet_repo_id(0), "filename": SHARED_XET_FILE }]),
+    )
+    .try_into()
+    .unwrap();
+    let cache = client.scan_cache().send().await.unwrap();
+    let blob_path = cached_file(&cache, &shared_xet_repo_id(0), SHARED_XET_FILE).blob_path.clone();
+    let payload = shared_store_payload(&cache_dir, &blob_path);
+
+    let local_path = repo
+        .download_file()
+        .filename(SHARED_XET_FILE)
+        .local_files_only(true)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(local_path, python_path);
+    assert_eq!(std::fs::read(&local_path).unwrap(), std::fs::read(&payload).unwrap());
+
+    let online_path = repo.download_file().filename(SHARED_XET_FILE).send().await.unwrap();
+    assert_eq!(online_path, python_path);
+    assert_eq!(shared_store_payload(&cache_dir, &blob_path), payload, "Rust must keep the store link");
+
+    assert_scans_match(&client, &python, &cache_dir).await;
 }

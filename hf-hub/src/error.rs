@@ -210,6 +210,13 @@ pub enum HFError {
     )]
     CacheNotEnabled,
 
+    /// The cache directory to scan does not exist.
+    #[error("Cache directory not found: {}. Use HFClientBuilder::cache_dir or set the HF_HUB_CACHE environment variable.", cache_dir.display())]
+    CacheNotFound {
+        /// Cache directory that was looked up.
+        cache_dir: std::path::PathBuf,
+    },
+
     /// Timed out waiting for an on-disk cache lock.
     #[error("Cache lock timed out: {}", path.display())]
     CacheLockTimeout {
