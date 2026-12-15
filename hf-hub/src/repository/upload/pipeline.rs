@@ -4,8 +4,9 @@
 //! the `preupload` endpoint in chunks (sending only each file's size and first 512 bytes), and grouped into
 //! adaptively-sized batches. Sealing a batch starts its LFS files' xet upload in the background, so the
 //! coordinator classifies and uploads the next batch while a committer waits for the previous one and
-//! commits it. xet computes each LFS file's sha256 while chunking (one read per file); files whose content
-//! matches the remote, and files the Hub ignores, are dropped before committing. A small
+//! commits it. xet computes each LFS file's sha256 while chunking (one read per file), or only its Xet hash
+//! for files the Hub classifies as "xet" (Xet V2 repos); files whose content matches the remote, and files
+//! the Hub ignores, are dropped before committing. A small
 //! folder lands as a single commit; a large one as several commits. Remote deletes ride the final commit, split
 //! over several commits when long, so an upload that fails midway never deletes anything (`huggingface_hub`
 //! instead sends them with the first commit, which it can because it walks the whole folder first). With `create_pr`,
@@ -23,11 +24,12 @@ use globset::GlobSet;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
-use xet::xet_session::XetFileInfo;
+use xet::xet_session::{Sha256Policy, XetFileInfo};
 
 use super::walk::compile_patterns;
 use super::{
-    CreateCommitParams, PreuploadFileInfo, UploadOperationsParams, git_blob_sha1, prepare_sample, uploaded_gitignore,
+    CreateCommitParams, LargeFileOid, PreuploadFileInfo, UploadMode, UploadOperationsParams, git_blob_sha1,
+    prepare_sample, uploaded_gitignore,
 };
 use crate::constants;
 use crate::error::{HFError, HFResult, NotFoundContext};
@@ -104,9 +106,12 @@ struct PreparedAdd {
     path_in_repo: String,
     source: AddSource,
     size: u64,
-    /// Remote sha256 of an LFS file being replaced, compared once xet reports the local one.
+    /// Remote sha256 (or Xet hash in Xet mode) of a large file being replaced, compared once xet reports
+    /// the local one.
     remote_oid: Option<String>,
     lfs: bool,
+    /// Uploaded without sha256 and committed by Xet hash (Xet V2 repos).
+    xet_mode: bool,
 }
 
 struct BatchAccumulator {
@@ -384,6 +389,7 @@ struct PendingLfs {
     path_in_repo: String,
     size: u64,
     remote_oid: Option<String>,
+    xet_mode: bool,
 }
 
 struct LfsBatch {
@@ -419,12 +425,13 @@ impl CommitJob {
 /// Uploaded LFS files ready to commit, minus those whose content already matches the remote.
 struct ResolvedLfs {
     adds: Vec<CommitOperation>,
-    uploaded: HashMap<String, (String, u64)>,
+    uploaded: HashMap<String, (LargeFileOid, u64)>,
     unchanged: usize,
 }
 
 /// Pairs a batch's LFS files with xet's per-file results (in the same order), using the sha256 xet
-/// computed while chunking for both the `lfsFile` oid and the unchanged check, like `huggingface_hub`.
+/// computed while chunking (or the Xet hash, in Xet mode) for both the `lfsFile` oid and the unchanged
+/// check, like `huggingface_hub`.
 fn resolve_lfs_uploads(files: Vec<PendingLfs>, infos: Vec<XetFileInfo>) -> HFResult<ResolvedLfs> {
     if files.len() != infos.len() {
         return Err(HFError::Other(format!("xet returned {} upload results for {} files", infos.len(), files.len())));
@@ -435,15 +442,20 @@ fn resolve_lfs_uploads(files: Vec<PendingLfs>, infos: Vec<XetFileInfo>) -> HFRes
         unchanged: 0,
     };
     for (file, info) in files.into_iter().zip(infos) {
-        let sha256 = info
-            .sha256
-            .ok_or_else(|| HFError::Other(format!("xet upload of {} returned no sha256", file.path_in_repo)))?;
-        if file.remote_oid.as_deref() == Some(sha256.as_str()) {
+        let oid = if file.xet_mode {
+            LargeFileOid::Xet(info.hash)
+        } else {
+            LargeFileOid::Sha256(
+                info.sha256
+                    .ok_or_else(|| HFError::Other(format!("xet upload of {} returned no sha256", file.path_in_repo)))?,
+            )
+        };
+        if file.remote_oid.as_deref() == Some(oid.as_str()) {
             tracing::debug!(path = file.path_in_repo.as_str(), "skipping unchanged file");
             resolved.unchanged += 1;
             continue;
         }
-        resolved.uploaded.insert(file.path_in_repo.clone(), (sha256, file.size));
+        resolved.uploaded.insert(file.path_in_repo.clone(), (oid, file.size));
         resolved.adds.push(uploaded_lfs_operation(file.path_in_repo));
     }
     Ok(resolved)
@@ -731,7 +743,7 @@ impl<T: RepoType> HFRepository<T> {
                         tracing::debug!(path = operation.path_in_repo.as_str(), "skipping file ignored by the Hub");
                         return Ok(Err(Skipped::Ignored));
                     }
-                    let lfs = size > 0 && info.upload_mode == "lfs";
+                    let lfs = size > 0 && matches!(info.upload_mode, UploadMode::Lfs | UploadMode::Xet);
                     if !lfs
                         && let Some(remote_oid) = info.oid.as_deref()
                         && remote_oid == git_blob_sha1(&operation.source, size).await?
@@ -743,8 +755,9 @@ impl<T: RepoType> HFRepository<T> {
                         path_in_repo: operation.path_in_repo,
                         source: operation.source,
                         size,
-                        remote_oid: info.oid.clone().filter(|_| lfs),
+                        remote_oid: info.remote_large_file_oid().filter(|_| lfs).map(str::to_owned),
                         lfs,
+                        xet_mode: info.upload_mode == UploadMode::Xet,
                     }))
                 }
             })
@@ -788,6 +801,7 @@ impl<T: RepoType> HFRepository<T> {
                     path_in_repo: add.path_in_repo.clone(),
                     size: add.size,
                     remote_oid: add.remote_oid,
+                    xet_mode: add.xet_mode,
                 });
                 xet_files.push((add.path_in_repo, add.source));
             } else {
@@ -808,11 +822,20 @@ impl<T: RepoType> HFRepository<T> {
             },
             None => (None, None),
         };
+        // A repo's large files share one mode; sha256 is only skipped when no file of the batch needs it.
+        let sha256_policy = if lfs_files.iter().all(|file| file.xet_mode) {
+            Sha256Policy::Skip
+        } else {
+            Sha256Policy::Compute
+        };
         let repository = self.clone();
         let revision = context.revision.to_string();
         let create_pr = context.create_pr;
-        let upload =
-            tokio::spawn(async move { repository.xet_upload(&xet_files, &revision, create_pr, &batch_progress).await });
+        let upload = tokio::spawn(async move {
+            repository
+                .xet_upload(&xet_files, &revision, create_pr, sha256_policy, &batch_progress)
+                .await
+        });
         job.lfs = Some(LfsBatch {
             files: lfs_files,
             upload: AbortOnDropHandle::new(upload),
@@ -1160,6 +1183,7 @@ mod tests {
             size,
             remote_oid: None,
             lfs,
+            xet_mode: false,
         }
     }
 
@@ -2167,6 +2191,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn preupload_advertises_xet_upload_mode() {
+        let hub = HubConfig::default();
+        let preupload_bodies = hub.preupload_bodies.clone();
+        let (sender, upload, _, _) =
+            start_tuned_upload(Duration::from_secs(3600), INITIAL_COMMIT_SIZE_INDEX, hub, upload_params()).await;
+        sender
+            .unbounded_send(Ok(UploadOperation::bytes("a.txt", b"a".as_slice())))
+            .unwrap();
+        drop(sender);
+        upload.await.unwrap().unwrap();
+        let bodies = preupload_bodies.lock().unwrap().clone();
+        assert!(!bodies.is_empty());
+        assert!(
+            bodies
+                .iter()
+                .all(|body| body["supportsXetUploadMode"] == serde_json::Value::Bool(true)),
+            "{bodies:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn preupload_omits_gitignore_when_not_uploaded() {
         let gitignores = preupload_gitignores(vec![
             UploadOperation::bytes("sub/.gitignore", b"*.log\n".as_slice()),
@@ -2364,6 +2409,14 @@ mod tests {
             path_in_repo: path.to_string(),
             size: 3,
             remote_oid: remote_oid.map(str::to_string),
+            xet_mode: false,
+        }
+    }
+
+    fn pending_xet(path: &str, remote_xet_hash: Option<&str>) -> PendingLfs {
+        PendingLfs {
+            xet_mode: true,
+            ..pending_lfs(path, remote_xet_hash)
         }
     }
 
@@ -2390,8 +2443,27 @@ mod tests {
             })
             .collect();
         assert_eq!(paths, ["b.bin", "c.bin"]);
-        assert_eq!(resolved.uploaded["b.bin"], ("new".to_string(), 3));
+        assert_eq!(resolved.uploaded["b.bin"], (LargeFileOid::Sha256("new".to_string()), 3));
         assert!(!resolved.uploaded.contains_key("a.bin"));
+    }
+
+    #[test]
+    fn resolved_xet_mode_files_use_the_xet_hash_without_sha256() {
+        let infos = vec![
+            XetFileInfo::new("same".to_string(), 3),
+            XetFileInfo::new("new".to_string(), 3),
+            XetFileInfo::new("fresh".to_string(), 3),
+        ];
+        let pending = vec![
+            pending_xet("a.bin", Some("same")),
+            pending_xet("b.bin", Some("old")),
+            pending_xet("c.bin", None),
+        ];
+        let resolved = resolve_lfs_uploads(pending, infos).unwrap();
+        assert_eq!(resolved.unchanged, 1);
+        assert!(!resolved.uploaded.contains_key("a.bin"));
+        assert_eq!(resolved.uploaded["b.bin"], (LargeFileOid::Xet("new".to_string()), 3));
+        assert_eq!(resolved.uploaded["c.bin"], (LargeFileOid::Xet("fresh".to_string()), 3));
     }
 
     #[test]
