@@ -252,12 +252,34 @@ impl NativeAnyHandle {
     }
 }
 
+/// What an xet upload writes to: decides how a 404 is reported and the `owner_kind` tracing field.
+#[derive(Clone, Copy)]
+enum XetUploadOwner {
+    Repo,
+    Bucket,
+}
+
+impl XetUploadOwner {
+    fn kind(self) -> &'static str {
+        match self {
+            XetUploadOwner::Repo => "repo",
+            XetUploadOwner::Bucket => "bucket",
+        }
+    }
+
+    fn not_found_context(self) -> crate::error::NotFoundContext {
+        match self {
+            XetUploadOwner::Repo => crate::error::NotFoundContext::Repo,
+            XetUploadOwner::Bucket => crate::error::NotFoundContext::Bucket,
+        }
+    }
+}
+
 /// Shared xet upload flow for both repositories and buckets.
 ///
 /// Callers build the xet write-token URL with the appropriate variant
 /// (repo + revision, or bucket id) and pass the corresponding `owner_id`
-/// and `NotFoundContext`. `owner_kind` is used as a structured tracing
-/// field value (`"repo"` or `"bucket"`).
+/// and `owner`.
 ///
 /// On wasm this is a stripped-down implementation: no filesystem paths
 /// (`AddSource::File` is wasm-unavailable) and no progress tracking.
@@ -267,12 +289,12 @@ async fn xet_upload_inner(
     files: &[(String, AddSource)],
     token_url: String,
     owner_id: &str,
-    not_found_ctx: crate::error::NotFoundContext,
-    owner_kind: &'static str,
+    owner: XetUploadOwner,
+    sha256_policy: Sha256Policy,
     progress: &Option<Progress>,
 ) -> HFResult<Vec<XetFileInfo>> {
-    tracing::info!(owner_kind, owner = owner_id, "fetching xet write token");
-    let conn = fetch_xet_connection_info(hf_client, &token_url, Some(owner_id), not_found_ctx).await?;
+    tracing::info!(owner_kind = owner.kind(), owner = owner_id, "fetching xet write token");
+    let conn = fetch_xet_connection_info(hf_client, &token_url, Some(owner_id), owner.not_found_context()).await?;
     tracing::info!(endpoint = conn.endpoint.as_str(), "xet write token obtained, building session");
 
     tracing::info!("building xet upload commit");
@@ -328,7 +350,7 @@ async fn xet_upload_inner(
                     }
                 }
                 let h = commit
-                    .upload_from_path(path.clone(), Sha256Policy::Compute)
+                    .upload_from_path(path.clone(), sha256_policy)
                     .await
                     .map_err(|e| HFError::xet(XetOperation::Upload, e))?;
                 task_id_or_stream.push(TaskKey::Id(h.task_id()));
@@ -340,7 +362,7 @@ async fn xet_upload_inner(
                 // the progress-polling loop below; its signature wants `Vec<u8>`,
                 // so we pay a one-shot copy here.
                 let h = commit
-                    .upload_bytes(bytes.to_vec(), Sha256Policy::Compute, Some(target_path.clone()))
+                    .upload_bytes(bytes.to_vec(), sha256_policy, Some(target_path.clone()))
                     .await
                     .map_err(|e| HFError::xet(XetOperation::Upload, e))?;
                 task_id_or_stream.push(TaskKey::Id(h.task_id()));
@@ -353,7 +375,7 @@ async fn xet_upload_inner(
                 // cloned XetStreamUpload handle in `handles`; we await each
                 // task's finish() before commit.commit() to avoid hanging.
                 let stream_handle = commit
-                    .upload_stream(Some(target_path.clone()), Sha256Policy::Compute)
+                    .upload_stream(Some(target_path.clone()), sha256_policy)
                     .await
                     .map_err(|e| HFError::xet(XetOperation::Upload, e))?;
                 let stream_handle_for_task = stream_handle.clone();
@@ -498,14 +520,12 @@ async fn xet_upload_inner(
     files: &[(String, crate::repository::AddSource)],
     token_url: String,
     owner_id: &str,
-    not_found_ctx: crate::error::NotFoundContext,
-    owner_kind: &'static str,
+    owner: XetUploadOwner,
+    sha256_policy: xet::xet_session::Sha256Policy,
     _progress: &Option<crate::progress::Progress>,
 ) -> HFResult<Vec<XetFileInfo>> {
-    use xet::xet_session::Sha256Policy;
-
-    tracing::info!(owner_kind, owner = owner_id, "fetching xet write token (wasm)");
-    let conn = fetch_xet_connection_info(hf_client, &token_url, Some(owner_id), not_found_ctx).await?;
+    tracing::info!(owner_kind = owner.kind(), owner = owner_id, "fetching xet write token (wasm)");
+    let conn = fetch_xet_connection_info(hf_client, &token_url, Some(owner_id), owner.not_found_context()).await?;
     tracing::info!(endpoint = conn.endpoint.as_str(), "xet write token obtained, building session (wasm)");
 
     tracing::info!("building xet upload commit (wasm)");
@@ -540,7 +560,7 @@ async fn xet_upload_inner(
     for (target_path, source) in files {
         tracing::info!(path = target_path.as_str(), "streaming xet upload (wasm)");
         let stream_handle = commit
-            .upload_stream(Some(target_path.clone()), Sha256Policy::Compute)
+            .upload_stream(Some(target_path.clone()), sha256_policy)
             .await
             .map_err(|e| HFError::xet(XetOperation::Upload, e))?;
 
@@ -809,6 +829,7 @@ impl<T: RepoType> HFRepository<T> {
         files: &[(String, crate::repository::AddSource)],
         revision: &str,
         create_pr: bool,
+        sha256_policy: xet::xet_session::Sha256Policy,
         progress: &Option<crate::progress::Progress>,
     ) -> HFResult<Vec<XetFileInfo>> {
         let repo_path = self.repo_path();
@@ -819,16 +840,8 @@ impl<T: RepoType> HFRepository<T> {
         if create_pr {
             token_url.push_str("?create_pr=1");
         }
-        xet_upload_inner(
-            &self.hf_client,
-            files,
-            token_url,
-            &repo_path,
-            crate::error::NotFoundContext::Repo,
-            "repo",
-            progress,
-        )
-        .await
+        xet_upload_inner(&self.hf_client, files, token_url, &repo_path, XetUploadOwner::Repo, sha256_policy, progress)
+            .await
     }
 }
 
@@ -845,8 +858,8 @@ impl crate::buckets::HFBucket {
             files,
             token_url,
             &bucket_id,
-            crate::error::NotFoundContext::Bucket,
-            "bucket",
+            XetUploadOwner::Bucket,
+            xet::xet_session::Sha256Policy::Compute,
             progress,
         )
         .await

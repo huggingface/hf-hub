@@ -30,6 +30,7 @@ use futures::stream::StreamExt;
 #[cfg(not(target_family = "wasm"))]
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
+use xet::xet_session::Sha256Policy;
 
 use super::{AddSource, CommitInfo, CommitOperation, HFRepository, RepoTreeEntry, RepoType};
 use crate::client::encode_ref;
@@ -48,9 +49,9 @@ struct CreateCommitParams<'a> {
     create_pr: bool,
     parent_commit: Option<String>,
     progress: Option<Progress>,
-    /// `path_in_repo` -> `(sha256_oid, size)` of adds already uploaded via xet. When set, the preupload
+    /// `path_in_repo` -> `(oid, size)` of adds already uploaded via xet. When set, the preupload
     /// step is skipped and every other add is inlined.
-    pre_uploaded_lfs: Option<&'a HashMap<String, (String, u64)>>,
+    pre_uploaded_lfs: Option<&'a HashMap<String, (LargeFileOid, u64)>>,
     /// Retry policy for the commit request; the client's when `None`.
     retry_config: Option<RetryConfig>,
 }
@@ -128,11 +129,10 @@ impl<T: RepoType> HFRepository<T> {
             });
         }
 
-        // Determine which files should be uploaded via xet (LFS) vs. inline
-        // (regular). Files uploaded via xet are referenced by their SHA256 OID
-        // in the commit NDJSON.
+        // Determine which files should be uploaded via xet vs. inline (regular). Files uploaded via
+        // xet are referenced in the commit NDJSON by their sha256 (LFS mode) or Xet hash (Xet mode).
         let preuploaded;
-        let lfs_uploaded: &HashMap<String, (String, u64)> = match params.pre_uploaded_lfs {
+        let lfs_uploaded: &HashMap<String, (LargeFileOid, u64)> = match params.pre_uploaded_lfs {
             Some(pre_uploaded) => pre_uploaded,
             None => {
                 preuploaded = self.preupload_and_upload_lfs_files(&params, revision).await?;
@@ -157,22 +157,12 @@ impl<T: RepoType> HFRepository<T> {
                     if let Some((oid, size)) = lfs_uploaded.get(path_in_repo) {
                         tracing::info!(
                             path = path_in_repo.as_str(),
+                            algo = oid.algo(),
                             oid = oid.as_str(),
                             size,
                             "adding lfsFile entry to commit"
                         );
-                        write_ndjson_line(
-                            &mut body,
-                            &serde_json::json!({
-                                "key": "lfsFile",
-                                "value": {
-                                    "path": path_in_repo,
-                                    "algo": "sha256",
-                                    "oid": oid,
-                                    "size": size,
-                                }
-                            }),
-                        )?;
+                        write_ndjson_line(&mut body, &lfs_file_entry(path_in_repo, oid, *size))?;
                     } else {
                         tracing::info!(path = path_in_repo.as_str(), "adding inline base64 file entry to commit");
                         write_inline_entry(&mut body, path_in_repo, source).await?;
@@ -309,13 +299,13 @@ impl<T: RepoType> HFRepository<T> {
     ///
     /// Always calls the preupload endpoint to determine upload mode per file.
     ///
-    /// Returns a map of path_in_repo -> (sha256_oid, size) for files that were
+    /// Returns a map of path_in_repo -> (oid, size) for files that were
     /// uploaded via xet and should be referenced as lfsFile in the commit.
     async fn preupload_and_upload_lfs_files(
         &self,
         params: &CreateCommitParams<'_>,
         revision: &str,
-    ) -> HFResult<HashMap<String, (String, u64)>> {
+    ) -> HFResult<HashMap<String, (LargeFileOid, u64)>> {
         let add_ops: Vec<(&String, &AddSource)> = params
             .operations
             .iter()
@@ -339,7 +329,7 @@ impl<T: RepoType> HFRepository<T> {
 
         let gitignore = uploaded_gitignore(add_ops.iter().map(|(path, source)| (path.as_str(), *source))).await?;
 
-        // Step 2: Call preupload endpoint to classify files as "lfs" or "regular"
+        // Step 2: Call preupload endpoint to classify files as "regular", "lfs" or "xet"
         tracing::info!("calling preupload endpoint to classify {} files", file_infos.len());
         let preupload_files = self
             .fetch_upload_modes(
@@ -355,30 +345,70 @@ impl<T: RepoType> HFRepository<T> {
             )
             .await?;
         tracing::info!(?preupload_files, "preupload classification complete");
-        let upload_modes: HashMap<&str, &str> = preupload_files
+        let upload_modes: HashMap<&str, UploadMode> = preupload_files
             .iter()
-            .map(|file| (file.path.as_str(), file.upload_mode.as_str()))
+            .map(|file| (file.path.as_str(), file.upload_mode))
             .collect();
 
-        // Step 3: Identify LFS files (empty files are always regular)
-        let lfs_files: Vec<&(String, u64, Vec<u8>, String, &AddSource)> = file_infos
-            .iter()
-            .filter(|(path, size, _, _, _)| {
-                *size > 0 && upload_modes.get(path.as_str()).is_some_and(|mode| *mode == "lfs")
-            })
-            .collect();
-
-        if lfs_files.is_empty() {
-            return Ok(HashMap::new());
+        // Step 3: Split large files by upload mode (empty files are always regular)
+        let mut lfs_files: Vec<&(String, u64, Vec<u8>, String, &AddSource)> = Vec::new();
+        let mut xet_files: Vec<&(String, u64, Vec<u8>, String, &AddSource)> = Vec::new();
+        for file_info in &file_infos {
+            let (path, size, _, _, _) = file_info;
+            match upload_modes.get(path.as_str()) {
+                Some(UploadMode::Lfs) if *size > 0 => lfs_files.push(file_info),
+                Some(UploadMode::Xet) if *size > 0 => xet_files.push(file_info),
+                _ => {},
+            }
         }
 
-        tracing::info!(
-            lfs_file_count = lfs_files.len(),
-            lfs_files = ?lfs_files.iter().map(|(p, s, _, _, _)| (p.as_str(), *s)).collect::<Vec<_>>(),
-            "files requiring LFS upload"
-        );
+        let mut uploaded = HashMap::new();
+        if !xet_files.is_empty() {
+            tracing::info!(
+                xet_file_count = xet_files.len(),
+                xet_files = ?xet_files.iter().map(|(p, s, _, _, _)| (p.as_str(), *s)).collect::<Vec<_>>(),
+                "files requiring Xet upload"
+            );
+            uploaded.extend(self.upload_xet_mode_files(params, revision, &xet_files).await?);
+        }
+        if !lfs_files.is_empty() {
+            tracing::info!(
+                lfs_file_count = lfs_files.len(),
+                lfs_files = ?lfs_files.iter().map(|(p, s, _, _, _)| (p.as_str(), *s)).collect::<Vec<_>>(),
+                "files requiring LFS upload"
+            );
+            uploaded.extend(self.upload_lfs_files_via_xet(params, revision, &lfs_files).await?);
+        }
+        Ok(uploaded)
+    }
 
-        self.upload_lfs_files_via_xet(params, revision, &lfs_files).await
+    /// Upload files the Hub classified as "xet" (Xet V2 repos): no LFS batch negotiation and no sha256,
+    /// the commit references each file by the Xet hash xet returns.
+    async fn upload_xet_mode_files(
+        &self,
+        params: &CreateCommitParams<'_>,
+        revision: &str,
+        xet_mode_files: &[&(String, u64, Vec<u8>, String, &AddSource)],
+    ) -> HFResult<HashMap<String, (LargeFileOid, u64)>> {
+        let files: Vec<(String, AddSource)> = xet_mode_files
+            .iter()
+            .map(|(path, _, _, _, source)| (path.clone(), (*source).clone()))
+            .collect();
+        let infos = self
+            .xet_upload(&files, revision, params.create_pr, Sha256Policy::Skip, &params.progress)
+            .await?;
+        if infos.len() != xet_mode_files.len() {
+            return Err(HFError::Other(format!(
+                "xet returned {} upload results for {} files",
+                infos.len(),
+                xet_mode_files.len()
+            )));
+        }
+        Ok(xet_mode_files
+            .iter()
+            .zip(infos)
+            .map(|((path, size, _, _, _), info)| (path.clone(), (LargeFileOid::Xet(info.hash), *size)))
+            .collect())
     }
 
     /// Call the Hub preupload endpoint to classify each file: its upload mode ("lfs" or
@@ -405,7 +435,7 @@ impl<T: RepoType> HFRepository<T> {
             })
             .collect();
 
-        let mut body = serde_json::json!({ "files": files_payload });
+        let mut body = serde_json::json!({ "files": files_payload, "supportsXetUploadMode": true });
         if let Some(gitignore) = gitignore {
             body["gitIgnore"] = serde_json::Value::from(gitignore);
         }
@@ -435,7 +465,7 @@ impl<T: RepoType> HFRepository<T> {
         params: &CreateCommitParams<'_>,
         revision: &str,
         lfs_files: &[&(String, u64, Vec<u8>, String, &AddSource)],
-    ) -> HFResult<HashMap<String, (String, u64)>> {
+    ) -> HFResult<HashMap<String, (LargeFileOid, u64)>> {
         // Step 4: SHA-256 was already computed alongside the preupload sample in
         // `prepare_source` — see the per-file `file_infos` tuple. We just
         // unpack it here instead of re-reading each source.
@@ -474,12 +504,12 @@ impl<T: RepoType> HFRepository<T> {
             .map(|(path, _, _, source)| (path.clone(), (*source).clone()))
             .collect();
 
-        self.xet_upload(&xet_files, revision, params.create_pr, &params.progress)
+        self.xet_upload(&xet_files, revision, params.create_pr, Sha256Policy::Compute, &params.progress)
             .await?;
 
-        let result: HashMap<String, (String, u64)> = lfs_with_sha
+        let result: HashMap<String, (LargeFileOid, u64)> = lfs_with_sha
             .into_iter()
-            .map(|(path, size, oid, _)| (path, (oid, size)))
+            .map(|(path, size, oid, _)| (path, (LargeFileOid::Sha256(oid), size)))
             .collect();
 
         Ok(result)
@@ -542,17 +572,77 @@ impl<T: RepoType> HFRepository<T> {
 
 // --- Preupload and LFS upload integration ---
 
+/// How the Hub wants a file uploaded, as classified by the preupload endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum UploadMode {
+    /// Inlined (base64) in the commit.
+    Regular,
+    /// Uploaded via xet and committed by sha256.
+    Lfs,
+    /// Xet V2 repos: uploaded via xet without sha256 and committed by Xet hash.
+    Xet,
+}
+
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PreuploadFileInfo {
     path: String,
-    upload_mode: String,
-    /// Current remote oid: the sha256 for LFS files, the git blob sha1 otherwise. Absent for new files.
+    upload_mode: UploadMode,
+    /// Current remote oid: the sha256 for LFS files, the git blob sha1 for regular files. Absent for new
+    /// files and for Xet-mode files.
     #[serde(default)]
     oid: Option<String>,
+    /// Current remote Xet hash of a Xet-mode file. Absent for new files.
+    #[serde(default)]
+    xet_hash: Option<String>,
     /// Whether the Hub ignores this path (e.g., `.gitignore` rules), in which case it is not committed.
     #[serde(default)]
     should_ignore: bool,
+}
+
+impl PreuploadFileInfo {
+    /// The remote oid a local large file is compared to: its sha256, or its Xet hash in Xet mode.
+    fn remote_large_file_oid(&self) -> Option<&str> {
+        match self.upload_mode {
+            UploadMode::Xet => self.xet_hash.as_deref(),
+            UploadMode::Lfs | UploadMode::Regular => self.oid.as_deref(),
+        }
+    }
+}
+
+/// Oid of a large file whose content xet already holds, which decides the `lfsFile` entry's `algo`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LargeFileOid {
+    Sha256(String),
+    Xet(String),
+}
+
+impl LargeFileOid {
+    fn algo(&self) -> &'static str {
+        match self {
+            LargeFileOid::Sha256(_) => "sha256",
+            LargeFileOid::Xet(_) => "xet",
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            LargeFileOid::Sha256(oid) | LargeFileOid::Xet(oid) => oid,
+        }
+    }
+}
+
+fn lfs_file_entry(path_in_repo: &str, oid: &LargeFileOid, size: u64) -> serde_json::Value {
+    serde_json::json!({
+        "key": "lfsFile",
+        "value": {
+            "path": path_in_repo,
+            "algo": oid.algo(),
+            "oid": oid.as_str(),
+            "size": size,
+        }
+    })
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -819,6 +909,45 @@ mod tests {
         assert!(names_missing(super::prepare_source(&source).await.unwrap_err()));
         assert!(names_missing(super::prepare_sample(&source).await.unwrap_err()));
         assert!(names_missing(super::git_blob_sha1(&source, 0).await.unwrap_err()));
+    }
+
+    #[test]
+    fn preupload_xet_mode_reports_the_remote_xet_hash() {
+        let response: super::PreuploadResponse = serde_json::from_str(
+            r#"{"files":[
+                {"path":"new.bin","uploadMode":"xet","shouldIgnore":false},
+                {"path":"same.bin","uploadMode":"xet","xetHash":"abc","shouldIgnore":false},
+                {"path":"v1.bin","uploadMode":"lfs","oid":"sha","shouldIgnore":false},
+                {"path":"a.txt","uploadMode":"regular","oid":"sha1","shouldIgnore":false}
+            ]}"#,
+        )
+        .unwrap();
+        let modes: Vec<(super::UploadMode, Option<&str>)> = response
+            .files
+            .iter()
+            .map(|file| (file.upload_mode, file.remote_large_file_oid()))
+            .collect();
+        assert_eq!(
+            modes,
+            [
+                (super::UploadMode::Xet, None),
+                (super::UploadMode::Xet, Some("abc")),
+                (super::UploadMode::Lfs, Some("sha")),
+                (super::UploadMode::Regular, Some("sha1")),
+            ]
+        );
+    }
+
+    #[test]
+    fn lfs_file_entry_carries_the_oid_algo() {
+        let xet = super::lfs_file_entry("model.bin", &super::LargeFileOid::Xet("abc".to_string()), 7);
+        assert_eq!(
+            xet,
+            serde_json::json!({"key":"lfsFile","value":{"path":"model.bin","algo":"xet","oid":"abc","size":7}})
+        );
+        let sha256 = super::lfs_file_entry("model.bin", &super::LargeFileOid::Sha256("def".to_string()), 7);
+        assert_eq!(sha256["value"]["algo"], "sha256");
+        assert_eq!(sha256["value"]["oid"], "def");
     }
 
     #[tokio::test]
