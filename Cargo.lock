@@ -268,15 +268,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "chrono"
-version = "0.4.46"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
-dependencies = [
- "num-traits",
-]
-
-[[package]]
 name = "ciborium"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1412,9 +1403,9 @@ dependencies = [
 name = "integration-tests"
 version = "0.0.0"
 dependencies = [
- "chrono",
  "futures",
  "hf-hub",
+ "jiff",
  "rand 0.10.4",
  "serde_json",
  "serial_test",

@@ -8,9 +8,9 @@ publish = false
 sha2 = "0.11"
 
 [dev-dependencies]
-chrono = { version = "0.4", default-features = false, features = ["std"] }
 futures = "0.3"
 hf-hub = { path = "../hf-hub", features = ["blocking"] }
+jiff = "1"
 rand = "0.10"
 serde_json = "1"
 serial_test = "3"
