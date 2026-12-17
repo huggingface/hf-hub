@@ -22,7 +22,9 @@ use tokio_util::task::AbortOnDropHandle;
 use xet::error::XetError;
 use xet::xet_session::XetFileInfo;
 #[cfg(not(target_family = "wasm"))]
-use xet::xet_session::{Sha256Policy, XetFileDownload, XetFileMetadata, XetFileUpload, XetStreamUpload};
+use xet::xet_session::{
+    GroupProgressReport, Sha256Policy, XetFileDownload, XetFileMetadata, XetFileUpload, XetStreamUpload,
+};
 
 use crate::client::HFClient;
 use crate::error::{HFError, HFResult, XetOperation};
@@ -152,24 +154,71 @@ impl Drop for AbortCommitOnDrop {
     }
 }
 
+/// Owns a spawned task's [`JoinHandle`](tokio::task::JoinHandle) and aborts it on drop.
+///
+/// Used to tie a detached poller task's lifetime to a local variable: if the enclosing future
+/// (e.g. a download or upload call) is dropped, aborted, or returns early before it explicitly
+/// tears the poller down, this guard's `Drop` still runs and cancels the task, so the poller
+/// cannot outlive the transfer it reports on.
+///
+/// Holds `None` when no task was spawned (no progress handler), so callers can tear the poller
+/// down unconditionally with [`AbortOnDrop::abort`].
+#[cfg(not(target_family = "wasm"))]
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+#[cfg(not(target_family = "wasm"))]
+impl AbortOnDrop {
+    /// Aborts the task now, instead of waiting for the guard to go out of scope.
+    fn abort(self) {
+        drop(self);
+    }
+
+    /// Aborts the task and waits for it to stop, so no callback it was running can fire afterwards.
+    async fn abort_and_join(mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = &self.0 {
+            handle.abort();
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn download_aggregate_progress(report: &GroupProgressReport) -> DownloadEvent {
+    DownloadEvent::AggregateProgress {
+        bytes_completed: report.total_bytes_completed,
+        total_bytes: report.total_bytes,
+        bytes_per_sec: report.total_bytes_completion_rate,
+        transfer_bytes_completed: report.total_transfer_bytes_completed,
+        transfer_bytes: report.total_transfer_bytes,
+        transfer_bytes_per_sec: report.total_transfer_bytes_completion_rate,
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 fn spawn_download_progress_poller(
     progress: &Option<Progress>,
     group: &xet::xet_session::XetFileDownloadGroup,
     tracked: Arc<Vec<TrackedDownload>>,
-) -> Option<AbortOnDropHandle<()>> {
-    let handler = progress.as_ref().cloned()?;
+) -> AbortOnDrop {
+    let Some(handler) = progress.as_ref().cloned() else {
+        return AbortOnDrop(None);
+    };
     let group = group.clone();
-    Some(AbortOnDropHandle::new(tokio::spawn(async move {
+    AbortOnDrop(Some(tokio::spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
             let report = group.progress();
-            handler.emit(DownloadEvent::AggregateProgress {
-                bytes_completed: report.total_bytes_completed,
-                total_bytes: report.total_bytes,
-                bytes_per_sec: report.total_bytes_completion_rate,
-            });
+            handler.emit(download_aggregate_progress(&report));
 
             let mut files = Vec::new();
 
@@ -385,12 +434,12 @@ async fn xet_upload_inner(
     let shared_handles: Arc<Vec<NativeAnyHandle>> = Arc::new(handles);
     let shared_name_map: Arc<HashMap<String, String>> = Arc::new(item_name_to_target_path);
 
-    let poll_handle = progress.as_ref().map(|handler| {
+    let poll_handle = AbortOnDrop(progress.as_ref().map(|handler| {
         let handler = handler.clone();
         let commit = commit.clone();
         let poll_handles = Arc::clone(&shared_handles);
         let poll_name_map = Arc::clone(&shared_name_map);
-        AbortOnDropHandle::new(tokio::spawn(async move {
+        tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 let report = commit.progress();
@@ -424,15 +473,15 @@ async fn xet_upload_inner(
                     files: file_progress,
                 });
             }
-        }))
-    });
+        })
+    }));
     // For streams, we need each `finish()` to land before `commit.commit()`
     // — otherwise the commit waits indefinitely on the in-flight cleaners.
     // For File/Bytes, the tasks are already queued in xet's runtime and run
     // concurrently with these awaits and with the polling closure above.
     let mut stream_xet_infos: HashMap<usize, XetFileInfo> = HashMap::with_capacity(stream_tasks.len());
-    for (i, task) in stream_tasks {
-        let info = task
+    for (i, jh) in stream_tasks {
+        let info = jh
             .await
             .map_err(|e| HFError::Other(format!("xet stream upload task panicked: {e}")))??;
         stream_xet_infos.insert(i, info);
@@ -440,7 +489,7 @@ async fn xet_upload_inner(
 
     let results = commit.commit().await.map_err(|e| HFError::xet(XetOperation::Upload, e))?;
     abort_guard.disarm();
-    drop(poll_handle);
+    poll_handle.abort();
     tracing::info!("xet upload commit complete");
 
     let final_files: Vec<FileProgress> = files
@@ -643,8 +692,9 @@ impl<T: RepoType> HFRepository<T> {
         let poll_handle = spawn_download_progress_poller(progress, &group, Arc::clone(&tracked));
 
         let result = group.finish().await;
-        drop(poll_handle);
-        result.map_err(|e| HFError::xet(XetOperation::Download, e))?;
+        poll_handle.abort_and_join().await;
+        let report = result.map_err(|e| HFError::xet(XetOperation::Download, e))?;
+        progress.emit(download_aggregate_progress(&report.progress));
         emit_remaining_completes(progress, &tracked);
 
         Ok(dest_path)
@@ -711,8 +761,9 @@ impl<T: RepoType> HFRepository<T> {
         let poll_handle = spawn_download_progress_poller(progress, &group, Arc::clone(&tracked));
 
         let result = group.finish().await;
-        drop(poll_handle);
-        result.map_err(|e| HFError::xet(XetOperation::Download, e))?;
+        poll_handle.abort_and_join().await;
+        let report = result.map_err(|e| HFError::xet(XetOperation::Download, e))?;
+        progress.emit(download_aggregate_progress(&report.progress));
         emit_remaining_completes(progress, &tracked);
 
         std::fs::rename(&incomplete_path, path)?;
@@ -788,8 +839,9 @@ impl<T: RepoType> HFRepository<T> {
         let poll_handle = spawn_download_progress_poller(progress, &group, Arc::clone(&tracked));
 
         let result = group.finish().await;
-        drop(poll_handle);
-        result.map_err(|e| HFError::xet(XetOperation::BatchDownload, e))?;
+        poll_handle.abort_and_join().await;
+        let report = result.map_err(|e| HFError::xet(XetOperation::BatchDownload, e))?;
+        progress.emit(download_aggregate_progress(&report.progress));
         emit_remaining_completes(progress, &tracked);
 
         for (incomplete, final_path) in &incomplete_paths {
@@ -920,8 +972,9 @@ impl crate::buckets::HFBucket {
         let poll_handle = spawn_download_progress_poller(progress, &group, Arc::clone(&tracked));
 
         let result = group.finish().await;
-        drop(poll_handle);
-        result.map_err(|e| HFError::xet(XetOperation::BucketBatchDownload, e))?;
+        poll_handle.abort_and_join().await;
+        let report = result.map_err(|e| HFError::xet(XetOperation::BucketBatchDownload, e))?;
+        progress.emit(download_aggregate_progress(&report.progress));
         emit_remaining_completes(progress, &tracked);
 
         for (incomplete, final_path) in &incomplete_paths {
@@ -1066,9 +1119,15 @@ impl<T: RepoType> HFRepository<T> {
 #[cfg(test)]
 mod tests {
     use xet::error::XetError;
-    use xet::xet_session::XetTaskState;
+    #[cfg(not(target_family = "wasm"))]
+    use xet::xet_session::{GroupProgressReport, XetTaskState};
 
-    use super::*;
+    use super::is_session_poisoned;
+    #[cfg(not(target_family = "wasm"))]
+    use super::{AbortCommitOnDrop, AbortOnDrop, download_aggregate_progress};
+    use crate::error::{HFError, XetOperation};
+    #[cfg(not(target_family = "wasm"))]
+    use crate::progress::DownloadEvent;
 
     #[test]
     fn test_session_poisoned_positive() {
@@ -1111,6 +1170,87 @@ mod tests {
             HFError::Xet { operation, .. } => assert_eq!(operation, XetOperation::Download),
             other => panic!("expected HFError::Xet, got {other:?}"),
         }
+    }
+
+    /// Spawns a task that never finishes on its own, guarded so that tearing its future down
+    /// closes the returned channel.
+    #[cfg(not(target_family = "wasm"))]
+    fn spawn_never_ending_task() -> (AbortOnDrop, tokio::sync::oneshot::Receiver<()>) {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _tx = tx; // dropped only when this task's future is torn down.
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            }
+        });
+        (AbortOnDrop(Some(handle)), rx)
+    }
+
+    /// Tearing down the task's future drops the sender, closing the channel; `rx` resolves (with a
+    /// `RecvError`, since nothing was ever sent) as soon as that happens. If the guard failed to
+    /// abort the task, this would hang until the timeout fires instead.
+    #[cfg(not(target_family = "wasm"))]
+    async fn assert_task_torn_down(rx: tokio::sync::oneshot::Receiver<()>) {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+            .await
+            .expect("task should have been aborted shortly after the guard was torn down");
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_abort_on_drop_aborts_task_when_dropped() {
+        let (guard, rx) = spawn_never_ending_task();
+        drop(guard);
+        assert_task_torn_down(rx).await;
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_abort_on_drop_aborts_task_on_explicit_abort() {
+        let (guard, rx) = spawn_never_ending_task();
+        guard.abort();
+        assert_task_torn_down(rx).await;
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_abort_on_drop_without_task_is_inert() {
+        AbortOnDrop(None).abort();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_abort_and_join_waits_for_task_teardown() {
+        let (guard, mut rx) = spawn_never_ending_task();
+        guard.abort_and_join().await;
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed)));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_download_aggregate_progress_keeps_transfer_separate_from_reconstruction() {
+        let report = GroupProgressReport {
+            total_bytes: 4_000,
+            total_bytes_completed: 100,
+            total_bytes_completion_rate: Some(10.0),
+            total_transfer_bytes: 500,
+            total_transfer_bytes_completed: 250,
+            total_transfer_bytes_completion_rate: Some(25.0),
+            ..Default::default()
+        };
+        let DownloadEvent::AggregateProgress {
+            bytes_completed,
+            total_bytes,
+            bytes_per_sec,
+            transfer_bytes_completed,
+            transfer_bytes,
+            transfer_bytes_per_sec,
+        } = download_aggregate_progress(&report)
+        else {
+            panic!("expected aggregate download progress");
+        };
+        assert_eq!((bytes_completed, total_bytes, bytes_per_sec), (100, 4_000, Some(10.0)));
+        assert_eq!((transfer_bytes_completed, transfer_bytes, transfer_bytes_per_sec), (250, 500, Some(25.0)));
     }
 
     #[cfg(not(target_family = "wasm"))]

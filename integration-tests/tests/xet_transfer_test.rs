@@ -13,9 +13,11 @@
 //! These tests are slow (uploading large files) and create real repositories.
 
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt;
+use hf_hub::progress::{DownloadEvent, ProgressEvent, ProgressHandler};
 use hf_hub::repository::AddSource;
 use hf_hub::{HFClient, HFClientBuilder, HFRepository, RepoTypeModel};
 use integration_tests::test_utils::*;
@@ -366,6 +368,119 @@ async fn test_upload_75mb_random_data_and_verify() {
 }
 
 // --- Xet streaming / range download tests ---
+
+#[derive(Default)]
+struct RecordingHandler {
+    events: Mutex<Vec<DownloadEvent>>,
+}
+
+impl ProgressHandler for RecordingHandler {
+    fn on_progress(&self, event: &ProgressEvent) {
+        if let ProgressEvent::Download(event) = event {
+            self.events.lock().unwrap().push(event.clone());
+        }
+    }
+}
+
+struct AggregateSnapshot {
+    bytes_completed: u64,
+    total_bytes: u64,
+    transfer_bytes_completed: u64,
+    transfer_bytes: u64,
+}
+
+/// Checks the xet aggregate progress contract: counters never go backwards, the final
+/// snapshot reports reconstruction and transfer both finished, and `Complete` comes last.
+fn assert_xet_aggregate_progress(events: &[DownloadEvent], expected_total_bytes: u64) {
+    assert!(
+        matches!(events.last(), Some(DownloadEvent::Complete)),
+        "last event should be Complete, got {:?}",
+        events.last()
+    );
+
+    let snapshots: Vec<AggregateSnapshot> = events
+        .iter()
+        .filter_map(|event| match event {
+            DownloadEvent::AggregateProgress {
+                bytes_completed,
+                total_bytes,
+                transfer_bytes_completed,
+                transfer_bytes,
+                ..
+            } => Some(AggregateSnapshot {
+                bytes_completed: *bytes_completed,
+                total_bytes: *total_bytes,
+                transfer_bytes_completed: *transfer_bytes_completed,
+                transfer_bytes: *transfer_bytes,
+            }),
+            _ => None,
+        })
+        .collect();
+    assert!(!snapshots.is_empty(), "xet download should emit AggregateProgress, got {events:?}");
+
+    for pair in snapshots.windows(2) {
+        assert!(pair[1].bytes_completed >= pair[0].bytes_completed, "reconstructed bytes went backwards");
+        assert!(
+            pair[1].transfer_bytes_completed >= pair[0].transfer_bytes_completed,
+            "transfer bytes went backwards"
+        );
+    }
+
+    let last = snapshots.last().unwrap();
+    assert_eq!(last.total_bytes, expected_total_bytes);
+    assert_eq!(last.bytes_completed, expected_total_bytes, "final snapshot should report reconstruction done");
+    assert!(last.transfer_bytes_completed > 0, "final snapshot should report fetched bytes");
+    assert_eq!(
+        last.transfer_bytes_completed, last.transfer_bytes,
+        "final snapshot should report every discovered transfer byte as fetched"
+    );
+}
+
+#[tokio::test]
+async fn test_xet_download_reports_transfer_and_reconstruction_progress() {
+    let Some(client) = prod_api() else { return };
+    let repo = repo_handle(&client, "hf-internal-testing", "tiny-gemma3");
+    let handler = Arc::new(RecordingHandler::default());
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = repo
+        .download_file()
+        .filename("model.safetensors")
+        .local_dir(dir.path().to_path_buf())
+        .progress(handler.clone())
+        .send()
+        .await
+        .unwrap();
+
+    let file_size = std::fs::metadata(&path).unwrap().len();
+    assert_xet_aggregate_progress(&handler.events.lock().unwrap(), file_size);
+}
+
+#[tokio::test]
+async fn test_xet_snapshot_download_reports_batch_transfer_progress() {
+    let Some(client) = prod_api() else { return };
+    let repo = repo_handle(&client, "hf-internal-testing", "tiny-gemma3");
+    let handler = Arc::new(RecordingHandler::default());
+
+    let dir = tempfile::tempdir().unwrap();
+    repo.snapshot_download()
+        .allow_patterns(vec![
+            "model.safetensors".to_string(),
+            "tokenizer.model".to_string(),
+            "config.json".to_string(),
+        ])
+        .local_dir(dir.path().to_path_buf())
+        .progress(handler.clone())
+        .send()
+        .await
+        .unwrap();
+
+    let xet_bytes: u64 = ["model.safetensors", "tokenizer.model"]
+        .iter()
+        .map(|name| std::fs::metadata(dir.path().join(name)).unwrap().len())
+        .sum();
+    assert_xet_aggregate_progress(&handler.events.lock().unwrap(), xet_bytes);
+}
 
 #[tokio::test]
 async fn test_xet_download_stream_full() {
