@@ -16,6 +16,8 @@ use std::{
 };
 
 use serde::Deserialize;
+#[cfg(not(target_family = "wasm"))]
+use tokio_util::task::AbortOnDropHandle;
 #[cfg(test)]
 use xet::error::XetError;
 use xet::xet_session::XetFileInfo;
@@ -125,6 +127,30 @@ fn emit_remaining_completes(progress: &Option<Progress>, tracked: &[TrackedDownl
         .collect();
     if !files.is_empty() {
         progress.emit(DownloadEvent::Progress { files });
+    }
+}
+
+/// Cancels a xet upload commit's in-flight file uploads when dropped before [`Self::disarm`], e.g.
+/// when the future driving the upload is cancelled. Dropping the commit alone leaves its spawned
+/// ingestion tasks running.
+#[cfg(not(target_family = "wasm"))]
+struct AbortCommitOnDrop(Option<xet::xet_session::XetUploadCommit>);
+
+#[cfg(not(target_family = "wasm"))]
+impl AbortCommitOnDrop {
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Drop for AbortCommitOnDrop {
+    fn drop(&mut self) {
+        if let Some(commit) = self.0.take()
+            && let Err(error) = commit.abort()
+        {
+            tracing::debug!(%error, "aborting xet upload commit failed");
+        }
     }
 }
 
@@ -317,6 +343,7 @@ async fn xet_upload_inner(
     .build()
     .await
     .map_err(|e| HFError::xet(XetOperation::Upload, e))?;
+    let abort_guard = AbortCommitOnDrop(Some(commit.clone()));
     tracing::info!("xet upload commit built, queuing file uploads");
 
     // Each file gets a handle; `task_id_or_stream` records, *in input order*,
@@ -333,7 +360,7 @@ async fn xet_upload_inner(
     let mut task_id_or_stream: Vec<TaskKey> = Vec::with_capacity(files.len());
     let mut handles: Vec<NativeAnyHandle> = Vec::with_capacity(files.len());
     let mut item_name_to_target_path: HashMap<String, String> = HashMap::with_capacity(files.len());
-    let mut stream_tasks: Vec<(usize, tokio::task::JoinHandle<HFResult<XetFileInfo>>)> = Vec::new();
+    let mut stream_tasks: Vec<(usize, AbortOnDropHandle<HFResult<XetFileInfo>>)> = Vec::new();
 
     for (i, (target_path, source)) in files.iter().enumerate() {
         tracing::info!(path = target_path.as_str(), "queuing xet upload");
@@ -382,7 +409,7 @@ async fn xet_upload_inner(
                 let source_for_task = s.clone();
                 stream_tasks.push((
                     i,
-                    tokio::spawn(async move {
+                    AbortOnDropHandle::new(tokio::spawn(async move {
                         let mut byte_stream = source_for_task.open();
                         while let Some(chunk) = futures::StreamExt::next(&mut byte_stream).await {
                             stream_handle_for_task
@@ -395,7 +422,7 @@ async fn xet_upload_inner(
                             .await
                             .map_err(|e| HFError::xet(XetOperation::Upload, e))?;
                         Ok::<_, HFError>(meta.xet_info)
-                    }),
+                    })),
                 ));
                 task_id_or_stream.push(TaskKey::Stream);
                 handles.push(NativeAnyHandle::Stream(stream_handle));
@@ -461,6 +488,7 @@ async fn xet_upload_inner(
     }
 
     let results = commit.commit().await.map_err(|e| HFError::xet(XetOperation::Upload, e))?;
+    abort_guard.disarm();
     poll_handle.abort();
     tracing::info!("xet upload commit complete");
 
@@ -1092,11 +1120,11 @@ impl<T: RepoType> HFRepository<T> {
 mod tests {
     use xet::error::XetError;
     #[cfg(not(target_family = "wasm"))]
-    use xet::xet_session::GroupProgressReport;
+    use xet::xet_session::{GroupProgressReport, XetTaskState};
 
     use super::is_session_poisoned;
     #[cfg(not(target_family = "wasm"))]
-    use super::{AbortOnDrop, download_aggregate_progress};
+    use super::{AbortCommitOnDrop, AbortOnDrop, download_aggregate_progress};
     use crate::error::{HFError, XetOperation};
     #[cfg(not(target_family = "wasm"))]
     use crate::progress::DownloadEvent;
@@ -1223,5 +1251,37 @@ mod tests {
         };
         assert_eq!((bytes_completed, total_bytes, bytes_per_sec), (100, 4_000, Some(10.0)));
         assert_eq!((transfer_bytes_completed, transfer_bytes, transfer_bytes_per_sec), (250, 500, Some(25.0)));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    async fn offline_upload_commit() -> xet::xet_session::XetUploadCommit {
+        let client = crate::HFClient::builder().endpoint("http://127.0.0.1:9").build().unwrap();
+        client
+            .xet_session()
+            .unwrap()
+            .0
+            .new_upload_commit()
+            .unwrap()
+            .with_endpoint("http://127.0.0.1:9".to_string())
+            .with_token_info("token".to_string(), u64::MAX)
+            .build()
+            .await
+            .unwrap()
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_abort_commit_on_drop_cancels_the_commit() {
+        let commit = offline_upload_commit().await;
+        drop(AbortCommitOnDrop(Some(commit.clone())));
+        assert!(matches!(commit.status(), Ok(XetTaskState::UserCancelled)), "{:?}", commit.status());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_disarmed_abort_commit_on_drop_leaves_the_commit_running() {
+        let commit = offline_upload_commit().await;
+        AbortCommitOnDrop(Some(commit.clone())).disarm();
+        assert!(matches!(commit.status(), Ok(XetTaskState::Running)), "{:?}", commit.status());
     }
 }
