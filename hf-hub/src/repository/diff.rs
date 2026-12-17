@@ -16,6 +16,8 @@ use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio_util::io::StreamReader;
 
+use super::GitHashAlgorithm;
+
 /// Errors produced while parsing raw diff lines into [`HFFileDiff`] values.
 ///
 /// These errors surface on the stream returned by
@@ -129,10 +131,6 @@ impl From<char> for GitStatus {
     }
 }
 
-fn is_object_id(id: &str) -> bool {
-    matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 /// Parse a single line of HF raw diff output into an `HFFileDiff`.
 ///
 /// Format reference: <https://git-scm.com/docs/diff-format#_raw_output_format>
@@ -165,7 +163,8 @@ fn parse_hf_diff_line(line: &str) -> Result<HFFileDiff, HFDiffParseError> {
     // Object ids are 40 hex chars on SHA-1 repos and 64 on SHA-256, each followed by `... `
     let (old_blob_id, line) = line.split_once("... ").ok_or_else(fmt_err)?;
     let (new_blob_id, line) = line.split_once("... ").ok_or_else(fmt_err)?;
-    if !is_object_id(old_blob_id) || !is_object_id(new_blob_id) || old_blob_id.len() != new_blob_id.len() {
+    let algorithm = GitHashAlgorithm::from_object_id(old_blob_id);
+    if algorithm.is_none() || algorithm != GitHashAlgorithm::from_object_id(new_blob_id) {
         return Err(fmt_err());
     }
     let status = line.chars().next().ok_or_else(fmt_err)?.into();
@@ -296,6 +295,12 @@ mod tests {
         assert_eq!(d.new_blob_id, "bb7453659ced8100324e1377f9b4388f5740236bb8be1ffb27d2a74940422963");
         assert_eq!(d.file_path, "a.txt");
         assert_eq!(d.new_file_path, None);
+    }
+
+    #[test]
+    fn mixed_length_blob_ids_are_rejected() {
+        let line = format!("T 7\t:000000 100644 {}... {}... A\ta.txt", "0".repeat(40), "b".repeat(64));
+        assert!(parse_hf_diff_line(&line).is_err());
     }
 
     #[test]
