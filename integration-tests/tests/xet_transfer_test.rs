@@ -475,11 +475,11 @@ async fn test_xet_snapshot_download_reports_batch_transfer_progress() {
         .await
         .unwrap();
 
-    let xet_bytes: u64 = ["model.safetensors", "tokenizer.model"]
+    let downloaded_bytes: u64 = ["model.safetensors", "tokenizer.model", "config.json"]
         .iter()
         .map(|name| std::fs::metadata(dir.path().join(name)).unwrap().len())
         .sum();
-    assert_xet_aggregate_progress(&handler.events.lock().unwrap(), xet_bytes);
+    assert_xet_aggregate_progress(&handler.events.lock().unwrap(), downloaded_bytes);
 }
 
 #[tokio::test]

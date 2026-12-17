@@ -25,6 +25,8 @@ use globset::{Glob, GlobMatcher};
 
 use crate::buckets::{BucketTreeEntry, BucketUpload, HFBucket, file_mtime_ms};
 use crate::error::{HFError, HFResult};
+#[cfg(not(target_family = "wasm"))]
+use crate::progress::DownloadProgress;
 use crate::progress::{DownloadEvent, EmitEvent, Progress};
 
 /// Direction for a bucket sync operation.
@@ -684,7 +686,8 @@ impl HFBucket {
                 total_files: xet_batch_files.len(),
                 total_bytes,
             });
-            self.xet_download_batch(&xet_batch_files, &params.progress).await?;
+            let download_progress = DownloadProgress::new(&params.progress);
+            self.xet_download_batch(&xet_batch_files, &download_progress).await?;
             params.progress.emit(DownloadEvent::Complete);
         }
 

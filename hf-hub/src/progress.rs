@@ -49,14 +49,15 @@
 //!   Start ──┐
 //!           │ (HEAD fan-out may precede this for snapshot downloads)
 //!   Progress ── Progress ── … ── AggregateProgress ── Progress ── …
-//!           │ (Progress = per-file deltas; AggregateProgress = xet batch
+//!           │ (Progress = per-file deltas; AggregateProgress = aggregate
 //!           │  totals. Either or both, interleaved.)
 //!   Complete
 //! ```
 //!
-//! For Xet downloads, `AggregateProgress` keeps reconstructed file bytes separate
-//! from network transfer bytes and rates. Use the transfer fields to show activity
-//! while reconstruction is still at zero; do not add the two byte counts together.
+//! `AggregateProgress` keeps logical file bytes separate from network transfer bytes and
+//! rates. Use the transfer fields to show activity while reconstruction is still at zero;
+//! do not add the two byte counts together. HTTP downloads emit it from the byte-stream
+//! path; xet batches emit it from their polling loop.
 //!
 //! # Implementing a handler
 //!
@@ -111,6 +112,7 @@
 //!   cases. Consumers that track completion should use a set keyed by filename to ignore repeats.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Receives progress updates from long-running upload and download operations.
 ///
@@ -342,9 +344,9 @@ pub enum DownloadEvent {
         files: Vec<FileProgress>,
     },
 
-    /// Aggregate progress for the in-flight xet batch (~10Hz).
+    /// Aggregate progress for the in-flight download (~10Hz for xet batches).
     ///
-    /// Logical bytes measure file reconstruction; transfer bytes measure network
+    /// Logical bytes measure file reconstruction/content; transfer bytes measure network
     /// activity and can advance before any reconstructed bytes are reported.
     /// Compression, caching and deduplication mean the two dimensions can differ.
     /// Transfer totals are discovered during reconstruction and can grow, so they
@@ -356,12 +358,14 @@ pub enum DownloadEvent {
         total_bytes: u64,
         /// Reconstruction rate in bytes/sec. `None` until enough samples accumulate.
         bytes_per_sec: Option<f64>,
-        /// Bytes fetched so far for the in-flight xet batch, from the network or xet's
-        /// chunk cache. Covers xet files only; plain HTTP downloads report per-file `Progress`.
+        /// Bytes fetched so far from the network or xet's chunk cache.
+        ///
+        /// For plain HTTP downloads this equals `bytes_completed`; for xet it can lead
+        /// reconstruction and can differ due to compression, caching and deduplication.
         transfer_bytes_completed: u64,
-        /// Fetch bytes discovered so far. Grows as reconstruction proceeds, so it is not a
-        /// stable total: for display, prefer `transfer_bytes_completed` and the rate without
-        /// a denominator.
+        /// Fetch bytes discovered so far. For xet this grows as reconstruction proceeds, so it
+        /// is not a stable total: for display, prefer `transfer_bytes_completed` and the rate
+        /// without a denominator.
         transfer_bytes: u64,
         /// Network transfer rate in bytes/sec. `None` until enough samples accumulate.
         transfer_bytes_per_sec: Option<f64>,
@@ -429,6 +433,268 @@ impl EmitEvent for Option<Progress> {
         if let Some(h) = self {
             h.on_progress(&event.into());
         }
+    }
+}
+
+/// Shared state for a download operation's aggregate byte counters.
+///
+/// Xet batches and HTTP downloads both update it, so mixed snapshots expose one
+/// combined `AggregateProgress` stream. Logical bytes count reconstructed file
+/// content; transfer bytes count network/cache fetches. Xet's transfer totals
+/// are discovered during reconstruction, so they are not a stable denominator.
+#[derive(Clone)]
+pub(crate) struct DownloadProgress {
+    inner: Arc<DownloadProgressInner>,
+}
+
+struct DownloadProgressInner {
+    handler: Option<Progress>,
+    xet_bytes_completed: AtomicU64,
+    xet_total_bytes: AtomicU64,
+    xet_transfer_bytes_completed: AtomicU64,
+    xet_transfer_bytes: AtomicU64,
+    http_bytes_completed: AtomicU64,
+    http_total_bytes: AtomicU64,
+    http_transfer_bytes_completed: AtomicU64,
+    http_transfer_bytes: AtomicU64,
+    http_active: std::sync::atomic::AtomicBool,
+    bytes_per_sec: AtomicU64,
+    transfer_bytes_per_sec: AtomicU64,
+    rate_state: std::sync::Mutex<HttpRateState>,
+}
+
+struct HttpRateState {
+    last_bytes_completed: u64,
+    last_transfer_bytes_completed: u64,
+    #[cfg(not(target_family = "wasm"))]
+    last_emit: Option<std::time::Instant>,
+}
+
+impl DownloadProgress {
+    pub(crate) fn new(handler: &Option<Progress>) -> Self {
+        Self {
+            inner: Arc::new(DownloadProgressInner {
+                handler: handler.clone(),
+                xet_bytes_completed: AtomicU64::new(0),
+                xet_total_bytes: AtomicU64::new(0),
+                xet_transfer_bytes_completed: AtomicU64::new(0),
+                xet_transfer_bytes: AtomicU64::new(0),
+                http_bytes_completed: AtomicU64::new(0),
+                http_total_bytes: AtomicU64::new(0),
+                http_transfer_bytes_completed: AtomicU64::new(0),
+                http_transfer_bytes: AtomicU64::new(0),
+                http_active: std::sync::atomic::AtomicBool::new(false),
+                bytes_per_sec: AtomicU64::new(f64::NAN.to_bits()),
+                transfer_bytes_per_sec: AtomicU64::new(f64::NAN.to_bits()),
+                rate_state: std::sync::Mutex::new(HttpRateState {
+                    last_bytes_completed: 0,
+                    last_transfer_bytes_completed: 0,
+                    #[cfg(not(target_family = "wasm"))]
+                    last_emit: None,
+                }),
+            }),
+        }
+    }
+
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.inner.handler.is_some()
+    }
+
+    /// Adds to the logical total, returning a handle for advancing completed bytes.
+    pub(crate) fn add_expected(&self, total_bytes: u64) -> DownloadProgressFile {
+        self.inner.http_active.store(true, Ordering::Relaxed);
+        self.inner.http_total_bytes.fetch_add(total_bytes, Ordering::Relaxed);
+        self.track_file(0)
+    }
+
+    pub(crate) fn track_file(&self, completed: u64) -> DownloadProgressFile {
+        DownloadProgressFile {
+            inner: Arc::new(std::sync::Mutex::new(DownloadProgressFileInner {
+                progress: self.clone(),
+                completed,
+                started: false,
+            })),
+        }
+    }
+
+    pub(crate) fn set_xet_report(
+        &self,
+        bytes_completed: u64,
+        total_bytes: u64,
+        bytes_per_sec: Option<f64>,
+        transfer_bytes_completed: u64,
+        transfer_bytes: u64,
+        transfer_bytes_per_sec: Option<f64>,
+    ) {
+        self.inner.xet_bytes_completed.store(bytes_completed, Ordering::Relaxed);
+        self.inner.xet_total_bytes.store(total_bytes, Ordering::Relaxed);
+        self.inner
+            .xet_transfer_bytes_completed
+            .store(transfer_bytes_completed, Ordering::Relaxed);
+        self.inner.xet_transfer_bytes.store(transfer_bytes, Ordering::Relaxed);
+        self.inner
+            .bytes_per_sec
+            .store(bytes_per_sec.map_or(f64::NAN.to_bits(), f64::to_bits), Ordering::Relaxed);
+        self.inner
+            .transfer_bytes_per_sec
+            .store(transfer_bytes_per_sec.map_or(f64::NAN.to_bits(), f64::to_bits), Ordering::Relaxed);
+    }
+
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn snapshot(&self) -> (u64, u64, u64, u64, Option<f64>, Option<f64>) {
+        fn optional_rate(bits: u64) -> Option<f64> {
+            let rate = f64::from_bits(bits);
+            (!rate.is_nan()).then_some(rate)
+        }
+
+        (
+            self.inner.xet_bytes_completed.load(Ordering::Relaxed)
+                + self.inner.http_bytes_completed.load(Ordering::Relaxed),
+            self.inner.xet_total_bytes.load(Ordering::Relaxed) + self.inner.http_total_bytes.load(Ordering::Relaxed),
+            self.inner.xet_transfer_bytes_completed.load(Ordering::Relaxed)
+                + self.inner.http_transfer_bytes_completed.load(Ordering::Relaxed),
+            self.inner.xet_transfer_bytes.load(Ordering::Relaxed)
+                + self.inner.http_transfer_bytes.load(Ordering::Relaxed),
+            optional_rate(self.inner.bytes_per_sec.load(Ordering::Relaxed)),
+            optional_rate(self.inner.transfer_bytes_per_sec.load(Ordering::Relaxed)),
+        )
+    }
+
+    fn http_rates(&self, bytes_completed: u64, transfer_bytes_completed: u64) -> (Option<f64>, Option<f64>) {
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = (bytes_completed, transfer_bytes_completed);
+            return (None, None);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            if !self.inner.http_active.load(Ordering::Relaxed) {
+                return (None, None);
+            }
+            let mut state = self.inner.rate_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = std::time::Instant::now();
+            let Some(last_emit) = state.last_emit else {
+                state.last_bytes_completed = bytes_completed;
+                state.last_transfer_bytes_completed = transfer_bytes_completed;
+                state.last_emit = Some(now);
+                return (None, None);
+            };
+            let elapsed = now.duration_since(last_emit).as_secs_f64();
+            if elapsed <= 0.0 {
+                return (None, None);
+            }
+            if bytes_completed < state.last_bytes_completed
+                || transfer_bytes_completed < state.last_transfer_bytes_completed
+            {
+                state.last_bytes_completed = bytes_completed;
+                state.last_transfer_bytes_completed = transfer_bytes_completed;
+                state.last_emit = Some(now);
+                return (None, None);
+            }
+            let bytes_rate = (bytes_completed - state.last_bytes_completed) as f64 / elapsed;
+            let transfer_rate =
+                (transfer_bytes_completed.saturating_sub(state.last_transfer_bytes_completed)) as f64 / elapsed;
+            state.last_bytes_completed = bytes_completed;
+            state.last_transfer_bytes_completed = transfer_bytes_completed;
+            state.last_emit = Some(now);
+            (Some(bytes_rate), Some(transfer_rate))
+        }
+    }
+
+    pub(crate) fn emit_progress(&self, files: Vec<FileProgress>) {
+        self.inner.handler.emit(DownloadEvent::Progress { files });
+    }
+
+    pub(crate) fn emit(&self) {
+        fn optional_rate(bits: u64) -> Option<f64> {
+            let rate = f64::from_bits(bits);
+            (!rate.is_nan()).then_some(rate)
+        }
+
+        let xet_completed = self.inner.xet_bytes_completed.load(Ordering::Relaxed);
+        let xet_total = self.inner.xet_total_bytes.load(Ordering::Relaxed);
+        let xet_transfer_completed = self.inner.xet_transfer_bytes_completed.load(Ordering::Relaxed);
+        let xet_transfer = self.inner.xet_transfer_bytes.load(Ordering::Relaxed);
+        let http_completed = self.inner.http_bytes_completed.load(Ordering::Relaxed);
+        let http_total = self.inner.http_total_bytes.load(Ordering::Relaxed);
+        let http_transfer_completed = self.inner.http_transfer_bytes_completed.load(Ordering::Relaxed);
+        let http_transfer = self.inner.http_transfer_bytes.load(Ordering::Relaxed);
+        let (http_bytes_per_sec, http_transfer_bytes_per_sec) =
+            self.http_rates(http_completed, http_transfer_completed);
+        let bytes_per_sec =
+            add_rates(optional_rate(self.inner.bytes_per_sec.load(Ordering::Relaxed)), http_bytes_per_sec);
+        let transfer_bytes_per_sec = add_rates(
+            optional_rate(self.inner.transfer_bytes_per_sec.load(Ordering::Relaxed)),
+            http_transfer_bytes_per_sec,
+        );
+        self.inner.handler.emit(DownloadEvent::AggregateProgress {
+            bytes_completed: xet_completed + http_completed,
+            total_bytes: xet_total + http_total,
+            bytes_per_sec,
+            transfer_bytes_completed: xet_transfer_completed + http_transfer_completed,
+            transfer_bytes: xet_transfer + http_transfer,
+            transfer_bytes_per_sec,
+        });
+    }
+}
+
+fn add_rates(left: Option<f64>, right: Option<f64>) -> Option<f64> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(left + right),
+        (Some(rate), None) | (None, Some(rate)) => Some(rate),
+        (None, None) => None,
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct DownloadProgressFile {
+    inner: Arc<std::sync::Mutex<DownloadProgressFileInner>>,
+}
+
+struct DownloadProgressFileInner {
+    progress: DownloadProgress,
+    completed: u64,
+    started: bool,
+}
+
+impl DownloadProgressFile {
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, DownloadProgressFileInner> {
+        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn emit(&self) {
+        let progress = self.lock_inner().progress.clone();
+        progress.emit();
+    }
+
+    pub(crate) fn is_started(&self) -> bool {
+        self.lock_inner().started
+    }
+
+    pub(crate) fn mark_started(&self) {
+        self.lock_inner().started = true;
+    }
+
+    pub(crate) fn advance(&self, bytes_completed: u64) {
+        let mut state = self.lock_inner();
+        let previous = state.completed;
+        state.completed = bytes_completed;
+        let progress = state.progress.clone();
+        drop(state);
+
+        let (completed, transfer_completed) =
+            &(&progress.inner.http_bytes_completed, &progress.inner.http_transfer_bytes_completed);
+        if bytes_completed >= previous {
+            let delta = bytes_completed - previous;
+            completed.fetch_add(delta, Ordering::Relaxed);
+            transfer_completed.fetch_add(delta, Ordering::Relaxed);
+        } else {
+            let delta = previous - bytes_completed;
+            completed.fetch_sub(delta, Ordering::Relaxed);
+            transfer_completed.fetch_sub(delta, Ordering::Relaxed);
+        }
+        let transfer_total = transfer_completed.load(Ordering::Relaxed);
+        progress.inner.http_transfer_bytes.store(transfer_total, Ordering::Relaxed);
     }
 }
 
