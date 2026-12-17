@@ -735,7 +735,7 @@ impl<T: RepoType> HFRepository<T> {
                     if !lfs
                         && let Some(remote_oid) = info.oid.as_deref()
                         && let Some(algorithm) = GitHashAlgorithm::from_object_id(remote_oid)
-                        && remote_oid == git_blob_id(&operation.source, size, algorithm).await?
+                        && git_blob_id(&operation.source, size, &algorithm).await?.as_deref() == Some(remote_oid)
                     {
                         tracing::debug!(path = operation.path_in_repo.as_str(), "skipping unchanged file");
                         return Ok(Err(Skipped::Unchanged));
@@ -2572,8 +2572,9 @@ mod tests {
 
     #[tokio::test]
     async fn unchanged_and_ignored_files_are_not_committed() {
-        let remote_x = super::super::git_blob_id(&AddSource::bytes(b"x".as_slice()), 1, GitHashAlgorithm::Sha1)
+        let remote_x = super::super::git_blob_id(&AddSource::bytes(b"x".as_slice()), 1, &GitHashAlgorithm::Sha1)
             .await
+            .unwrap()
             .unwrap();
         let hub = HubConfig {
             remote_oids: HashMap::from([("f0.txt".to_string(), remote_x), ("f1.txt".to_string(), "0".repeat(40))]),
@@ -2590,8 +2591,9 @@ mod tests {
 
     #[tokio::test]
     async fn sha256_remote_oid_marks_regular_file_unchanged() {
-        let remote_x = super::super::git_blob_id(&AddSource::bytes(b"x".as_slice()), 1, GitHashAlgorithm::Sha256)
+        let remote_x = super::super::git_blob_id(&AddSource::bytes(b"x".as_slice()), 1, &GitHashAlgorithm::Sha256)
             .await
+            .unwrap()
             .unwrap();
         let hub = HubConfig {
             remote_oids: HashMap::from([
@@ -2611,8 +2613,9 @@ mod tests {
 
     #[tokio::test]
     async fn fully_unchanged_upload_makes_no_commit_and_opens_no_pr() {
-        let remote_x = super::super::git_blob_id(&AddSource::bytes(b"x".as_slice()), 1, GitHashAlgorithm::Sha1)
+        let remote_x = super::super::git_blob_id(&AddSource::bytes(b"x".as_slice()), 1, &GitHashAlgorithm::Sha1)
             .await
+            .unwrap()
             .unwrap();
         let hub = HubConfig {
             remote_oids: file_names(0..30).into_iter().map(|path| (path, remote_x.clone())).collect(),

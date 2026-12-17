@@ -52,7 +52,7 @@ use crate::error::{HFError, HFResult};
 use crate::{constants, retry};
 
 /// Hash algorithm of a repository's Git object ids, as in Git's `extensions.objectFormat`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum GitHashAlgorithm {
@@ -60,6 +60,9 @@ pub enum GitHashAlgorithm {
     Sha1,
     /// SHA-256 object ids (64 hex characters).
     Sha256,
+    /// An algorithm this version of the crate does not know, with the value the Hub sent.
+    #[serde(untagged)]
+    Unknown(String),
 }
 
 impl GitHashAlgorithm {
@@ -491,7 +494,8 @@ pub struct ModelInfo {
     pub gated: Option<GatedApprovalMode>,
     /// GGUF-specific metadata, when the repo contains GGUF files.
     pub gguf: Option<serde_json::Value>,
-    /// Hash algorithm of the repo's Git object ids, `None` when `expand` is set without `"hashAlgorithm"`.
+    /// Hash algorithm of the repo's Git object ids. Set by repo info, unless `expand` is set without
+    /// `"hashAlgorithm"`; always `None` in listings, which do not return it.
     pub hash_algorithm: Option<GitHashAlgorithm>,
     /// Inference-providers status. Currently, `Some("warm")` when the model is served by at least
     /// one provider, `None` otherwise.
@@ -561,7 +565,8 @@ pub struct DatasetInfo {
     pub internal_id: Option<String>,
     /// Owner of the repo (the part before `/` in `id`).
     pub author: Option<String>,
-    /// Hash algorithm of the repo's Git object ids, `None` when `expand` is set without `"hashAlgorithm"`.
+    /// Hash algorithm of the repo's Git object ids. Set by repo info, unless `expand` is set without
+    /// `"hashAlgorithm"`; always `None` in listings, which do not return it.
     pub hash_algorithm: Option<GitHashAlgorithm>,
     /// Git commit SHA at the revision the response describes.
     pub sha: Option<String>,
@@ -619,7 +624,8 @@ pub struct SpaceInfo {
     pub internal_id: Option<String>,
     /// Owner of the repo (the part before `/` in `id`).
     pub author: Option<String>,
-    /// Hash algorithm of the repo's Git object ids, `None` when `expand` is set without `"hashAlgorithm"`.
+    /// Hash algorithm of the repo's Git object ids. Set by repo info, unless `expand` is set without
+    /// `"hashAlgorithm"`; always `None` in listings, which do not return it.
     pub hash_algorithm: Option<GitHashAlgorithm>,
     /// Git commit SHA at the revision the response describes.
     pub sha: Option<String>,
@@ -687,7 +693,8 @@ pub struct KernelInfo {
     pub internal_id: Option<String>,
     /// Owner of the repo (the part before `/` in `id`).
     pub author: Option<String>,
-    /// Hash algorithm of the repo's Git object ids, `None` when `expand` is set without `"hashAlgorithm"`.
+    /// Hash algorithm of the repo's Git object ids. Set by repo info, unless `expand` is set without
+    /// `"hashAlgorithm"`; always `None` in listings, which do not return it.
     pub hash_algorithm: Option<GitHashAlgorithm>,
     /// Git commit SHA at the revision the response describes.
     pub sha: Option<String>,
@@ -782,12 +789,12 @@ impl RepoInfo {
     }
 
     /// Hash algorithm of the repo's Git object ids, `None` when `expand` is set without `"hashAlgorithm"`.
-    pub fn hash_algorithm(&self) -> Option<GitHashAlgorithm> {
+    pub fn hash_algorithm(&self) -> Option<&GitHashAlgorithm> {
         match self {
-            Self::Model(info) => info.hash_algorithm,
-            Self::Dataset(info) => info.hash_algorithm,
-            Self::Space(info) => info.hash_algorithm,
-            Self::Kernel(info) => info.hash_algorithm,
+            Self::Model(info) => info.hash_algorithm.as_ref(),
+            Self::Dataset(info) => info.hash_algorithm.as_ref(),
+            Self::Space(info) => info.hash_algorithm.as_ref(),
+            Self::Kernel(info) => info.hash_algorithm.as_ref(),
         }
     }
 
@@ -2283,6 +2290,7 @@ mod tests {
         for (value, expected) in [
             (Some("sha256"), Some(GitHashAlgorithm::Sha256)),
             (Some("sha1"), Some(GitHashAlgorithm::Sha1)),
+            (Some("sha3-256"), Some(GitHashAlgorithm::Unknown("sha3-256".to_string()))),
             (None, None),
         ] {
             let mut body = serde_json::json!({"id": "acme/thing"});
@@ -2296,8 +2304,20 @@ mod tests {
                 RepoInfo::Kernel(serde_json::from_value(body).unwrap()),
             ];
             for info in infos {
-                assert_eq!(info.hash_algorithm(), expected, "{value:?}");
+                assert_eq!(info.hash_algorithm(), expected.as_ref(), "{value:?}");
             }
+        }
+    }
+
+    #[test]
+    fn hash_algorithm_round_trips_the_hub_value() {
+        for (algorithm, value) in [
+            (GitHashAlgorithm::Sha1, "sha1"),
+            (GitHashAlgorithm::Sha256, "sha256"),
+            (GitHashAlgorithm::Unknown("sha3-256".to_string()), "sha3-256"),
+        ] {
+            assert_eq!(serde_json::to_value(&algorithm).unwrap(), value);
+            assert_eq!(serde_json::from_value::<GitHashAlgorithm>(value.into()).unwrap(), algorithm);
         }
     }
 

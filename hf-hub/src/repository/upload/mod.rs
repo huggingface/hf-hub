@@ -745,11 +745,13 @@ async fn prepare_sample(source: &AddSource) -> HFResult<(u64, Vec<u8>)> {
 }
 
 /// Git blob id of a source (`hash("blob {size}\0" + content)`), the oid the Hub reports for regular files.
+/// `None` for an algorithm this crate cannot hash with.
 #[cfg(not(target_family = "wasm"))]
-async fn git_blob_id(source: &AddSource, size: u64, algorithm: GitHashAlgorithm) -> HFResult<String> {
+async fn git_blob_id(source: &AddSource, size: u64, algorithm: &GitHashAlgorithm) -> HFResult<Option<String>> {
     match algorithm {
-        GitHashAlgorithm::Sha1 => hash_git_blob::<Sha1>(source, size).await,
-        GitHashAlgorithm::Sha256 => hash_git_blob::<Sha256>(source, size).await,
+        GitHashAlgorithm::Sha1 => hash_git_blob::<Sha1>(source, size).await.map(Some),
+        GitHashAlgorithm::Sha256 => hash_git_blob::<Sha256>(source, size).await.map(Some),
+        GitHashAlgorithm::Unknown(_) => Ok(None),
     }
 }
 
@@ -788,7 +790,7 @@ async fn hash_git_blob<D: Digest + Send + 'static>(source: &AddSource, size: u64
 mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    use super::GitHashAlgorithm::{Sha1, Sha256};
+    use super::GitHashAlgorithm::{Sha1, Sha256, Unknown};
 
     #[tokio::test]
     async fn inline_entry_round_trips() {
@@ -824,8 +826,16 @@ mod tests {
             ),
         ] {
             let source = super::AddSource::bytes(content);
-            assert_eq!(super::git_blob_id(&source, content.len() as u64, algorithm).await.unwrap(), expected);
+            let blob_id = super::git_blob_id(&source, content.len() as u64, &algorithm).await.unwrap();
+            assert_eq!(blob_id.as_deref(), Some(expected));
         }
+        let unknown = Unknown("sha3-256".to_string());
+        assert_eq!(
+            super::git_blob_id(&super::AddSource::bytes(b"x".as_slice()), 1, &unknown)
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[tokio::test]
@@ -838,7 +848,11 @@ mod tests {
         assert!(names_missing(super::read_source_bytes(&source).await.unwrap_err()));
         assert!(names_missing(super::prepare_source(&source).await.unwrap_err()));
         assert!(names_missing(super::prepare_sample(&source).await.unwrap_err()));
-        assert!(names_missing(super::git_blob_id(&source, 0, super::GitHashAlgorithm::Sha1).await.unwrap_err()));
+        assert!(names_missing(
+            super::git_blob_id(&source, 0, &super::GitHashAlgorithm::Sha1)
+                .await
+                .unwrap_err()
+        ));
     }
 
     #[tokio::test]
