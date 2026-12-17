@@ -263,6 +263,7 @@ impl HFClientBuilder {
         let retry_config = RetryConfig {
             max_attempts: self.retry_max_attempts.unwrap_or(retry::DEFAULT_MAX_ATTEMPTS),
             base_delay: self.retry_base_delay.unwrap_or(retry::DEFAULT_BASE_DELAY),
+            max_delay: None,
         };
 
         Ok(HFClient {

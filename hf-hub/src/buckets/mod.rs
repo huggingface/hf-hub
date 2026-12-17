@@ -315,7 +315,7 @@ impl HFBucket {
     ///   - `xet_hash` (`String`): xet content hash from a prior xet upload — the bytes must already be in xet storage;
     ///     this call only registers metadata.
     ///   - `size` (`u64`): file size in bytes.
-    ///   - `mtime` (`Option<u64>`): last modification time as a Unix timestamp in seconds.
+    ///   - `mtime` (`Option<u64>`): last modification time as a Unix timestamp in milliseconds.
     ///   - `content_type` (`Option<String>`): MIME type (e.g., `"text/plain"`).
     /// - `delete`: bucket-relative paths to remove from the bucket.
     /// - `copy`: server-side copies into this bucket. Each [`BucketCopyFile`] requires:
@@ -609,11 +609,7 @@ impl HFBucket {
             .map(|(f, xet_info)| {
                 let metadata = std::fs::metadata(&f.local).ok();
                 let size = metadata.as_ref().map(|m| m.len()).or(xet_info.file_size).unwrap_or(0);
-                let mtime = metadata
-                    .as_ref()
-                    .and_then(|m| m.modified().ok())
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs());
+                let mtime = metadata.as_ref().and_then(file_mtime_ms);
 
                 BucketAddFile {
                     path: f.remote.clone(),
@@ -750,7 +746,7 @@ pub struct BucketAddFile {
     pub xet_hash: String,
     /// File size in bytes.
     pub size: u64,
-    /// Last modification time as a Unix timestamp (seconds).
+    /// Last modification time as a Unix timestamp in milliseconds.
     pub mtime: Option<u64>,
     /// MIME content type (e.g., `"text/plain"`, `"application/octet-stream"`).
     pub content_type: Option<String>,
@@ -908,6 +904,15 @@ impl BucketUpload {
             remote: remote.into(),
         }
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn file_mtime_ms(metadata: &std::fs::Metadata) -> Option<u64> {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
 }
 
 /// One file to download via [`HFBucket::download_files`].
@@ -1301,6 +1306,16 @@ mod tests {
             content_type: None,
         };
         assert!(bare.size.is_none() && bare.mtime.is_none() && bare.content_type.is_none());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_file_mtime_ms_returns_milliseconds() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mtime = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_700_000_000_123);
+        file.as_file().set_modified(mtime).unwrap();
+        let metadata = std::fs::metadata(file.path()).unwrap();
+        assert_eq!(super::file_mtime_ms(&metadata), Some(1_700_000_000_123));
     }
 }
 

@@ -19,10 +19,8 @@ fn prod_sync_api() -> Option<HFClientSync> {
             .build()
             .expect("Failed to create HFClient")
     } else {
-        if std::env::var(HF_TOKEN).is_err() {
-            return None;
-        }
-        HFClientBuilder::new().build().expect("Failed to create HFClient")
+        let token = local_token()?;
+        HFClientBuilder::new().token(token).build().expect("Failed to create HFClient")
     };
     Some(HFClientSync::from_inner(client).expect("Failed to create HFClientSync"))
 }
@@ -36,10 +34,8 @@ fn ci_sync_api() -> Option<HFClientSync> {
             .build()
             .expect("Failed to create HFClient")
     } else {
-        if std::env::var(HF_TOKEN).is_err() {
-            return None;
-        }
-        HFClientBuilder::new().build().expect("Failed to create HFClient")
+        let token = local_token()?;
+        HFClientBuilder::new().token(token).build().expect("Failed to create HFClient")
     };
     Some(HFClientSync::from_inner(client).expect("Failed to create HFClientSync"))
 }

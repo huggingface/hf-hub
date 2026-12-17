@@ -40,6 +40,11 @@ struct ProgressState {
     spinner: Option<ProgressBar>,
     upload_bars_active: bool,
     upload_total_files: usize,
+    /// Line for the first landed commit, held back until a second commit shows the upload is
+    /// multi-commit; single-commit uploads print no per-commit lines.
+    first_commit_line: Option<String>,
+    /// Unchanged and ignored files left out of the current upload, printed when it completes.
+    skipped_files: (usize, usize),
 }
 
 fn bytes_style() -> ProgressStyle {
@@ -125,6 +130,8 @@ impl CliProgressHandler {
                 spinner: None,
                 upload_bars_active: false,
                 upload_total_files: 0,
+                first_commit_line: None,
+                skipped_files: (0, 0),
             }),
         }
     }
@@ -283,6 +290,8 @@ impl CliProgressHandler {
                 total_bytes: _,
             } => {
                 state.upload_total_files = *total_files;
+                state.first_commit_line = None;
+                state.skipped_files = (0, 0);
                 if let Some(spinner) = state.spinner.take() {
                     spinner.finish_and_clear();
                     self.multi.remove(&spinner);
@@ -309,7 +318,7 @@ impl CliProgressHandler {
                     }
                     let pbar = self.multi.add(ProgressBar::new(0));
                     pbar.set_style(aggregate_bytes_style());
-                    pbar.set_message(format!("Processing Files (0 / {})", state.upload_total_files));
+                    pbar.set_message("Processing Files");
                     state.processing_bar = Some(pbar);
 
                     let tbar = self.multi.add(ProgressBar::new(0));
@@ -326,10 +335,13 @@ impl CliProgressHandler {
                     bar.set_length(*total_bytes);
                     bar.set_position(*bytes_completed);
                     let remaining = total_bytes.saturating_sub(*bytes_completed);
+                    let counts = if total_count == 0 {
+                        completed_count.to_string()
+                    } else {
+                        format!("{completed_count} / {total_count}")
+                    };
                     bar.set_message(format!(
-                        "Processing Files ({} / {}) • {} • ETA {}",
-                        completed_count,
-                        total_count,
+                        "Processing Files ({counts}) • {} • ETA {}",
                         format_rate(*bytes_per_sec),
                         format_eta(remaining, *bytes_per_sec),
                     ));
@@ -352,6 +364,24 @@ impl CliProgressHandler {
                     self.process_upload_file_progress(&mut state, fp);
                 }
             },
+            UploadEvent::CommitCompleted {
+                commit_index,
+                commit_oid,
+            } => {
+                let short_oid = commit_oid.as_deref().map(|oid| &oid[..oid.len().min(7)]).unwrap_or("?");
+                let line = format!("  committed batch {} ({short_oid})", commit_index + 1);
+                if *commit_index == 0 {
+                    state.first_commit_line = Some(line);
+                } else {
+                    if let Some(first) = state.first_commit_line.take() {
+                        let _ = self.multi.println(first);
+                    }
+                    let _ = self.multi.println(line);
+                }
+            },
+            UploadEvent::PullRequestOpened { pr_num, pr_url } => {
+                let _ = self.multi.println(format!("  opened pull request #{pr_num}: {pr_url}"));
+            },
             UploadEvent::Committing => {
                 self.cleanup_upload_bars(&mut state);
                 if let Some(spinner) = state.spinner.take() {
@@ -364,13 +394,25 @@ impl CliProgressHandler {
                 bar.enable_steady_tick(std::time::Duration::from_millis(100));
                 state.spinner = Some(bar);
             },
+            UploadEvent::FilesSkipped { unchanged, ignored } => {
+                state.skipped_files.0 += unchanged;
+                state.skipped_files.1 += ignored;
+            },
             UploadEvent::Complete => {
+                state.first_commit_line = None;
+                let (unchanged, ignored) = std::mem::take(&mut state.skipped_files);
+                if unchanged + ignored > 0 {
+                    let _ = self
+                        .multi
+                        .println(format!("  skipped {unchanged} unchanged and {ignored} ignored files"));
+                }
                 self.cleanup_upload_bars(&mut state);
                 if let Some(spinner) = state.spinner.take() {
                     spinner.finish_and_clear();
                     self.multi.remove(&spinner);
                 }
             },
+            _ => {},
         }
     }
 

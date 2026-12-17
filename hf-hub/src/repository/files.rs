@@ -222,6 +222,48 @@ impl CommitOperation {
     }
 }
 
+/// File added by [`HFRepository::upload_folder`]'s multi-commit pipeline.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Debug, Clone)]
+pub(crate) struct UploadOperation {
+    /// Destination path within the repository.
+    pub path_in_repo: String,
+    /// Source of the uploaded contents.
+    pub source: AddSource,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl UploadOperation {
+    /// Upload operation for any [`AddSource`].
+    pub fn new(path_in_repo: impl Into<String>, source: AddSource) -> Self {
+        Self {
+            path_in_repo: path_in_repo.into(),
+            source,
+        }
+    }
+
+    /// Upload operation backed by a local file path. See [`CommitOperation::add_file`].
+    pub fn file(path_in_repo: impl Into<String>, source: impl Into<PathBuf>) -> Self {
+        Self::new(path_in_repo, AddSource::file(source))
+    }
+
+    /// Upload operation backed by in-memory bytes. See [`CommitOperation::add_bytes`].
+    #[cfg(test)]
+    pub fn bytes(path_in_repo: impl Into<String>, source: impl Into<Bytes>) -> Self {
+        Self::new(path_in_repo, AddSource::bytes(source))
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl From<UploadOperation> for CommitOperation {
+    fn from(operation: UploadOperation) -> Self {
+        CommitOperation::Add {
+            path_in_repo: operation.path_in_repo,
+            source: operation.source,
+        }
+    }
+}
+
 /// Stream of byte chunks produced by a [`StreamSource`].
 ///
 /// `Send` on native targets; the bound is dropped on wasm, where streams
@@ -233,11 +275,11 @@ pub type SourceByteStream = Pin<Box<dyn Stream<Item = HFResult<Bytes>>>>;
 
 /// Factory that produces a fresh [`SourceByteStream`] each time `open` is called.
 ///
-/// The upload pipeline reads a source up to three times — a small "sample"
-/// prefix for the preupload classification, the full content for the LFS SHA-256
-/// hash, and the full content for the xet upload — so a one-shot stream isn't
-/// enough. Implementations must be cheap to re-open and produce identical bytes
-/// across opens.
+/// Uploads read a source more than once — a small "sample" prefix for the preupload
+/// classification, then the full content for hashing (`create_commit`'s LFS SHA-256, or the
+/// git blob id that detects an unchanged regular file) and for the upload itself — so a
+/// one-shot stream isn't enough. Implementations must be cheap to re-open and produce identical
+/// bytes across opens.
 ///
 /// The trait requires `Send + Sync` so that [`AddSource`] (and therefore
 /// `CommitOperation::Add { source }`) can be moved between tasks.
@@ -354,9 +396,16 @@ pub(super) fn extract_commit_hash(response: &reqwest::Response) -> Option<String
         .map(|s| s.to_string())
 }
 
+/// Size in bytes of the content a response describes.
+///
+/// `X-Linked-Size` wins for full responses and for redirects, whose `Content-Length` describes the
+/// redirect body rather than the target file. A `206` instead reports its range length through
+/// `Content-Length`.
 pub(crate) fn extract_file_size(response: &reqwest::Response) -> Option<u64> {
     let headers = response.headers();
-    if let Some(linked_size) = headers.get(constants::HEADER_X_LINKED_SIZE) {
+
+    let partial_content = response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+    if !partial_content && let Some(linked_size) = headers.get(constants::HEADER_X_LINKED_SIZE) {
         return linked_size.to_str().ok().and_then(|value| value.parse().ok());
     }
 
@@ -442,6 +491,20 @@ mod tests {
     fn extract_file_size_trusts_linked_size_on_redirect() {
         let resp = response_with(307, &[("x-linked-size", "818"), ("content-length", "341")]);
         assert_eq!(extract_file_size(&resp), Some(818));
+    }
+
+    #[test]
+    fn extract_file_size_ignores_linked_size_on_partial_content() {
+        // A 206's Content-Length is the length of the returned range, while X-Linked-Size still
+        // describes the whole file. Some CDN edges echo both.
+        let resp = response_with(206, &[("x-linked-size", "818"), ("content-length", "20")]);
+        assert_eq!(extract_file_size(&resp), Some(20));
+    }
+
+    #[test]
+    fn extract_file_size_partial_content_without_content_length() {
+        let resp = response_with(206, &[("x-linked-size", "818")]);
+        assert_eq!(extract_file_size(&resp), None);
     }
 
     #[test]

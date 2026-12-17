@@ -29,9 +29,9 @@ globset = "0.4"
 base64 = "0.22"
 pathdiff = "0.2"
 percent-encoding = "2"
-tokio-util = { version = "0.7", features = ["io"] }
+tokio-util = { version = "0.7", features = ["io", "rt"] }
 tracing = "0.1"
-hf-xet = { version = "1.6", default-features = false }
+hf-xet = { version = "1.8.2", default-features = false }
 sha2 = "0.11"
 
 [features]
@@ -49,6 +49,11 @@ socks = ["reqwest/socks"]
 # 3986 forbids (`[`, `]`, `^`, `|`), so downloads of such filenames failed
 # with a bare `302 Found`. reqwest itself only requires 0.6.8.
 tower-http = { version = "0.6.9", default-features = false }
+sha1 = "0.11"
+dunce = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 # `tokio-retry` -> `rand` 0.8 -> `rand_core` 0.6 -> `getrandom` 0.2 transitively

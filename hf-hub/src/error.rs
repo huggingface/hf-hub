@@ -210,6 +210,13 @@ pub enum HFError {
     )]
     CacheNotEnabled,
 
+    /// The cache directory to scan does not exist.
+    #[error("Cache directory not found: {}. Use HFClientBuilder::cache_dir or set the HF_HUB_CACHE environment variable.", cache_dir.display())]
+    CacheNotFound {
+        /// Cache directory that was looked up.
+        cache_dir: std::path::PathBuf,
+    },
+
     /// Timed out waiting for an on-disk cache lock.
     #[error("Cache lock timed out: {}", path.display())]
     CacheLockTimeout {
@@ -231,6 +238,16 @@ pub enum HFError {
     /// Filesystem I/O error.
     #[error(transparent)]
     Io(#[from] std::io::Error),
+
+    /// Filesystem I/O error on a known local path.
+    #[error("I/O error on {}: {source}", path.display())]
+    LocalIo {
+        /// Local path the failed operation was acting on.
+        path: std::path::PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
 
     /// JSON serialization or deserialization error.
     #[error(transparent)]

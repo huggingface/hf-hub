@@ -29,6 +29,14 @@ pub fn is_ci() -> bool {
     *VALUE.get_or_init(|| std::env::var(GITHUB_ACTIONS).is_ok())
 }
 
+/// Resolve the token for local (non-CI) runs from `HF_TOKEN`.
+///
+/// Returns `None` when the variable is unset or empty so callers can skip their test
+/// instead of issuing unauthenticated requests that fail with `401`.
+pub fn local_token() -> Option<String> {
+    std::env::var(HF_TOKEN).ok().filter(|token| !token.is_empty())
+}
+
 pub fn write_enabled() -> bool {
     static VALUE: OnceLock<bool> = OnceLock::new();
     *VALUE.get_or_init(|| std::env::var(HF_TEST_WRITE).ok().is_some_and(|v| v == "1"))

@@ -195,8 +195,11 @@ hf-hub/
 │   │   │   ├── listing.rs          # list_files, list_tree, get_paths_info, get_file_metadata
 │   │   │   ├── download.rs         # download_file, download_file_stream, download_file_to_bytes,
 │   │   │   │                       #   snapshot_download (private helper structs live here)
-│   │   │   └── upload.rs           # upload_file, upload_folder, create_commit, delete_file/folder
-│   │   │                           #   (private helper structs live here)
+│   │   │   └── upload/
+│   │   │       ├── mod.rs          # upload_file, upload_folder, create_commit, delete_file/folder
+│   │   │       │                   #   (private helper structs live here)
+│   │   │       ├── pipeline.rs     # Multi-commit pipeline backing upload_folder (native-only)
+│   │   │       └── walk.rs         # upload_folder folder walk + allow/ignore/delete glob filtering (native-only)
 │   │   ├── spaces.rs               # Spaces component: HFSpace handle, SpaceRuntime, SpaceVariable,
 │   │   │                           #   runtime/hardware/secrets/variables/duplicate
 │   │   ├── users.rs                # Users component: User/Organization/OrgMembership, whoami,
@@ -209,6 +212,8 @@ hf-hub/
 │   │   │   └── sync.rs             # BucketSync* types, HFBucket::sync — plan computation and execution
 │   │   └── cache/
 │   │       ├── mod.rs              # CachedFileInfo/CachedRepoInfo/HFCacheInfo + scan_cache API
+│   │       ├── delete.rs           # DeleteCacheStrategy, HFCacheInfo::delete_revisions/delete_files
+│   │       ├── shared_blobs.rs     # private: read/sweep Python's shared-blob store (<cache>/blobs/)
 │   │       └── storage.rs          # pub(crate) on-disk plumbing: scan, locking, ref read/write, symlinks
 │   ├── tests/
 │   │   └── future_size.rs          # Regression tests: heavyweight builder send() futures stay boxed/small

@@ -17,6 +17,8 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 pub(crate) struct RetryConfig {
     pub max_attempts: usize,
     pub base_delay: Duration,
+    /// Cap on each backoff delay before jitter; uncapped when `None`.
+    pub max_delay: Option<Duration>,
 }
 
 impl Default for RetryConfig {
@@ -24,6 +26,7 @@ impl Default for RetryConfig {
         Self {
             max_attempts: DEFAULT_MAX_ATTEMPTS,
             base_delay: DEFAULT_BASE_DELAY,
+            max_delay: None,
         }
     }
 }
@@ -171,17 +174,23 @@ fn log_exhausted(max_attempts: usize, result: &Result<Response, ReqwestError>) {
     error!(url = %url, max_attempts, "retry exhausted");
 }
 
+type RetryDelays = std::iter::Take<std::iter::Map<ExponentialBackoff, fn(Duration) -> Duration>>;
+
 /// Delay iterator used between retry attempts.
 ///
 /// Yields at most `config.max_attempts` durations. With `base_delay = B` and `max_attempts = N`
 /// the pre-jitter schedule is `2B, 4B, 8B, ..., 2^N * B`; `jitter` multiplies each by a random
 /// factor in `[0, 1)`, so the total sleep budget is bounded above by `B * (2^(N+1) - 2)`.
-fn delay_strategy(config: &RetryConfig) -> impl Iterator<Item = Duration> {
+/// `max_delay` caps each pre-jitter delay.
+fn delay_strategy(config: &RetryConfig) -> RetryDelays {
     let base_ms = config.base_delay.as_millis().min(u64::MAX as u128) as u64;
-    ExponentialBackoff::from_millis(2)
-        .factor(base_ms)
-        .map(jitter)
-        .take(config.max_attempts)
+    let backoff = ExponentialBackoff::from_millis(2).factor(base_ms);
+    match config.max_delay {
+        Some(max_delay) => backoff.max_delay(max_delay),
+        None => backoff,
+    }
+    .map(jitter as fn(Duration) -> Duration)
+    .take(config.max_attempts)
 }
 
 /// Retry the provided async request factory using the given config.
@@ -243,11 +252,50 @@ where
     }
 }
 
+/// Backoff for resuming a download whose response body was cut off mid-transfer.
+/// Mirrors `huggingface_hub`'s `http_get`: the backoff starts over whenever the
+/// download received new bytes, so only consecutive failures without progress
+/// exhaust it.
+pub(crate) struct ResumeBudget {
+    config: RetryConfig,
+    delays: RetryDelays,
+    resumed_from: u64,
+}
+
+impl ResumeBudget {
+    pub(crate) fn new(config: &RetryConfig, bytes_received: u64) -> Self {
+        Self {
+            config: *config,
+            delays: delay_strategy(config),
+            resumed_from: bytes_received,
+        }
+    }
+
+    /// Waits out the next backoff delay when `err` is a transient body error with retries left,
+    /// otherwise returns `err`.
+    pub(crate) async fn wait_to_resume(&mut self, err: HFError, bytes_received: u64) -> HFResult<()> {
+        let (source, url) = match err {
+            HFError::Request { source, url } if is_transient_body_error(&source) => (source, url),
+            err => return Err(err),
+        };
+        let url_str = url.as_deref().unwrap_or("<unknown url>");
+        if bytes_received > self.resumed_from {
+            self.delays = delay_strategy(&self.config);
+            self.resumed_from = bytes_received;
+        }
+        let Some(delay) = self.delays.next() else {
+            error!(url = %url_str, max_attempts = self.config.max_attempts, bytes_received, error = %source, "download interrupted, max retries exceeded");
+            return Err(HFError::Request { source, url });
+        };
+        warn!(url = %url_str, bytes_received, error = %source, "download interrupted, resuming");
+        sleep(delay).await;
+        Ok(())
+    }
+}
+
 /// Runs `attempt`, running it again when its response body is cut off
 /// mid-transfer so it can resume from the `bytes_received` it recorded.
-/// Mirrors `huggingface_hub`'s `http_get`: the backoff starts over whenever an
-/// attempt received new bytes, so only consecutive failures without progress
-/// exhaust it. Each attempt sends its request through [`retry`] on its own.
+/// Each attempt sends its request through [`retry`] on its own.
 pub(crate) async fn resume_on_body_error<T, F, Fut>(
     config: &RetryConfig,
     bytes_received: &AtomicU64,
@@ -257,25 +305,11 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = HFResult<T>>,
 {
-    let mut delays = delay_strategy(config);
-    let mut resumed_from = bytes_received.load(Ordering::Relaxed);
+    let mut budget = ResumeBudget::new(config, bytes_received.load(Ordering::Relaxed));
     loop {
         match attempt().await {
-            Err(HFError::Request { source, url }) if is_transient_body_error(&source) => {
-                let url_str = url.as_deref().unwrap_or("<unknown url>");
-                let received = bytes_received.load(Ordering::Relaxed);
-                if received > resumed_from {
-                    delays = delay_strategy(config);
-                    resumed_from = received;
-                }
-                let Some(delay) = delays.next() else {
-                    error!(url = %url_str, max_attempts = config.max_attempts, bytes_received = received, error = %source, "download interrupted, max retries exceeded");
-                    return Err(HFError::Request { source, url });
-                };
-                warn!(url = %url_str, bytes_received = received, error = %source, "download interrupted, resuming");
-                sleep(delay).await;
-            },
-            result => return result,
+            Err(err) => budget.wait_to_resume(err, bytes_received.load(Ordering::Relaxed)).await?,
+            ok => return ok,
         }
     }
 }
@@ -374,9 +408,20 @@ mod tests {
         let config = RetryConfig {
             max_attempts: 4,
             base_delay: Duration::from_millis(10),
+            max_delay: None,
         };
         let total: Duration = delay_strategy(&config).sum();
         assert!(total < Duration::from_millis(500), "total sleep budget {total:?} exceeds 500ms");
+    }
+
+    #[test]
+    fn retry_delays_are_capped_at_max_delay() {
+        let config = RetryConfig {
+            max_attempts: 8,
+            base_delay: Duration::from_secs(1),
+            max_delay: Some(Duration::from_secs(8)),
+        };
+        assert!(delay_strategy(&config).all(|delay| delay <= Duration::from_secs(8)));
     }
 
     fn response(status: u16, retry_after: Option<&str>) -> Response {
@@ -479,6 +524,7 @@ mod tests {
         let config = RetryConfig {
             max_attempts: 3,
             base_delay: Duration::from_millis(1),
+            max_delay: None,
         };
         let started = std::time::Instant::now();
         let response = retry(&config, || client.get(&url).send()).await.unwrap();
@@ -498,6 +544,7 @@ mod tests {
         let config = RetryConfig {
             max_attempts: 3,
             base_delay: Duration::from_millis(1),
+            max_delay: None,
         };
         let response = retry(&config, || client.get(&url).send()).await.unwrap();
 

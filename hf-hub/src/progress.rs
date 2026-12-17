@@ -30,6 +30,19 @@
 //!   Complete
 //! ```
 //!
+//! `upload_folder` may split the upload into several commits, and upload the next batches while one
+//! is committed, so `Progress` aggregates every batch in flight. It reports `PullRequestOpened` once
+//! when `create_pr` opens a pull request (before its first commit), `FilesSkipped` whenever unchanged
+//! or ignored files are left out, and `CommitCompleted` after every commit, including the final one.
+//! `Committing` is emitted once:
+//! before the final batch's commit(s) when the end of the input is already known, otherwise right
+//! after the last `CommitCompleted`:
+//!
+//! ```text
+//!   Start ── [PullRequestOpened] ── Progress … ── CommitCompleted ── Progress … ── CommitCompleted
+//!       ── … ── Committing ── CommitCompleted ── Complete
+//! ```
+//!
 //! ## Download event sequence
 //!
 //! ```text
@@ -131,6 +144,10 @@ use std::sync::Arc;
 pub trait ProgressHandler: Send + Sync {
     /// Invoked by the library for each progress event. The `event` reference is
     /// only valid for the duration of the call.
+    ///
+    /// Called from async tasks, sometimes while a lock that keeps events ordered is
+    /// held: return quickly and never block. Hand slow work such as terminal I/O to
+    /// another thread.
     fn on_progress(&self, event: &ProgressEvent);
 }
 
@@ -217,9 +234,14 @@ pub enum ProgressEvent {
 /// Lifecycle events for a single upload operation. See the [module-level
 /// docs](self) for the `Start` → `Progress` → `Committing` → `Complete` ordering and
 /// the silent-gap caveats.
+///
+/// `#[non_exhaustive]`: matches must include a wildcard arm so new events can be added without a
+/// SemVer break.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum UploadEvent {
-    /// Upload has begun; totals are known.
+    /// Upload has begun. For `upload_folder`, operations are discovered
+    /// incrementally, so both totals are `0` here and `Progress::total_bytes` grows instead.
     Start {
         /// Number of files the operation will upload (excludes deletes and other
         /// non-add operations in a commit).
@@ -243,7 +265,8 @@ pub enum UploadEvent {
     Progress {
         /// Logical content bytes processed so far across all files.
         bytes_completed: u64,
-        /// Total logical content bytes for the operation (matches `Start.total_bytes`).
+        /// Total logical content bytes for the operation (matches `Start.total_bytes`, except for
+        /// `upload_folder`, where it grows as operations are discovered).
         total_bytes: u64,
         /// Rate of logical content processing in bytes/sec. `None` during warm-up.
         bytes_per_sec: Option<f64>,
@@ -258,8 +281,40 @@ pub enum UploadEvent {
     },
 
     /// Emitted once, immediately before the commit API call. Signals that all byte
-    /// transfer is done; the call itself is silent until `Complete`.
+    /// transfer is done; the call itself is silent until `Complete`. For a multi-commit
+    /// `upload_folder`, emitted once: before the final batch is committed
+    /// when the end of the input is already known, otherwise after the last
+    /// [`CommitCompleted`](Self::CommitCompleted).
     Committing,
+
+    /// Emitted by `upload_folder` with `create_pr` once the pull request is
+    /// opened, before anything is committed to it. If the upload later fails, the pull request stays
+    /// open with the commits that landed; resume into it with `revision = "refs/pr/{pr_num}"`.
+    PullRequestOpened {
+        /// Number of the opened pull request.
+        pr_num: u64,
+        /// URL of the opened pull request.
+        pr_url: String,
+    },
+
+    /// Emitted by `upload_folder` after each of its commits lands, including the final one.
+    /// Large folders are uploaded as several commits; this reports each as it completes.
+    CommitCompleted {
+        /// 0-based index of the commit that just landed.
+        commit_index: usize,
+        /// SHA of the landed commit, when the API returned one.
+        commit_oid: Option<String>,
+    },
+
+    /// Emitted by `upload_folder` when files are left out of the upload: `unchanged` files
+    /// already match the remote content, `ignored` files are excluded by the repository's `.gitignore` rules.
+    /// Counts are per event; sum them for the upload's totals.
+    FilesSkipped {
+        /// Files whose content matches the remote one.
+        unchanged: usize,
+        /// Files the Hub ignores.
+        ignored: usize,
+    },
 
     /// Terminal event on success. Not emitted on failure — check the returned `Result`.
     Complete,
