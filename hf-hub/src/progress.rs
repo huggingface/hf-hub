@@ -111,8 +111,7 @@
 //!   e.g., a file may receive multiple `FileStatus::Complete` events across `Progress` and a final cleanup emit in edge
 //!   cases. Consumers that track completion should use a set keyed by filename to ignore repeats.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Receives progress updates from long-running upload and download operations.
 ///
@@ -449,25 +448,82 @@ pub(crate) struct DownloadProgress {
 
 struct DownloadProgressInner {
     handler: Option<Progress>,
-    xet_bytes_completed: AtomicU64,
-    xet_total_bytes: AtomicU64,
-    xet_transfer_bytes_completed: AtomicU64,
-    xet_transfer_bytes: AtomicU64,
-    http_bytes_completed: AtomicU64,
-    http_total_bytes: AtomicU64,
-    http_transfer_bytes_completed: AtomicU64,
-    http_transfer_bytes: AtomicU64,
-    http_active: std::sync::atomic::AtomicBool,
-    bytes_per_sec: AtomicU64,
-    transfer_bytes_per_sec: AtomicU64,
-    rate_state: std::sync::Mutex<HttpRateState>,
+    state: Mutex<DownloadProgressState>,
+    emit_lock: Mutex<()>,
 }
 
+struct DownloadProgressState {
+    xet: XetProgress,
+    http: HttpProgress,
+    #[cfg(not(target_family = "wasm"))]
+    http_rate: HttpRateState,
+    last_emitted: Option<AggregateSnapshot>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct XetProgress {
+    bytes_completed: u64,
+    total_bytes: u64,
+    transfer_bytes_completed: u64,
+    transfer_bytes: u64,
+    rates: TransferRates,
+    active: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct HttpProgress {
+    bytes_completed: u64,
+    total_bytes: u64,
+    transfer_bytes_completed: u64,
+    transfer_bytes: u64,
+    active: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct TransferRates {
+    bytes_per_sec: Option<f64>,
+    transfer_bytes_per_sec: Option<f64>,
+}
+
+#[cfg(not(target_family = "wasm"))]
 struct HttpRateState {
     last_bytes_completed: u64,
     last_transfer_bytes_completed: u64,
-    #[cfg(not(target_family = "wasm"))]
     last_emit: Option<std::time::Instant>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl HttpRateState {
+    fn new() -> Self {
+        Self {
+            last_bytes_completed: 0,
+            last_transfer_bytes_completed: 0,
+            last_emit: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct AggregateSnapshot {
+    bytes_completed: u64,
+    total_bytes: u64,
+    bytes_per_sec: Option<f64>,
+    transfer_bytes_completed: u64,
+    transfer_bytes: u64,
+    transfer_bytes_per_sec: Option<f64>,
+}
+
+impl AggregateSnapshot {
+    fn into_event(self) -> DownloadEvent {
+        DownloadEvent::AggregateProgress {
+            bytes_completed: self.bytes_completed,
+            total_bytes: self.total_bytes,
+            bytes_per_sec: self.bytes_per_sec,
+            transfer_bytes_completed: self.transfer_bytes_completed,
+            transfer_bytes: self.transfer_bytes,
+            transfer_bytes_per_sec: self.transfer_bytes_per_sec,
+        }
+    }
 }
 
 impl DownloadProgress {
@@ -475,23 +531,14 @@ impl DownloadProgress {
         Self {
             inner: Arc::new(DownloadProgressInner {
                 handler: handler.clone(),
-                xet_bytes_completed: AtomicU64::new(0),
-                xet_total_bytes: AtomicU64::new(0),
-                xet_transfer_bytes_completed: AtomicU64::new(0),
-                xet_transfer_bytes: AtomicU64::new(0),
-                http_bytes_completed: AtomicU64::new(0),
-                http_total_bytes: AtomicU64::new(0),
-                http_transfer_bytes_completed: AtomicU64::new(0),
-                http_transfer_bytes: AtomicU64::new(0),
-                http_active: std::sync::atomic::AtomicBool::new(false),
-                bytes_per_sec: AtomicU64::new(f64::NAN.to_bits()),
-                transfer_bytes_per_sec: AtomicU64::new(f64::NAN.to_bits()),
-                rate_state: std::sync::Mutex::new(HttpRateState {
-                    last_bytes_completed: 0,
-                    last_transfer_bytes_completed: 0,
+                state: Mutex::new(DownloadProgressState {
+                    xet: XetProgress::default(),
+                    http: HttpProgress::default(),
                     #[cfg(not(target_family = "wasm"))]
-                    last_emit: None,
+                    http_rate: HttpRateState::new(),
+                    last_emitted: None,
                 }),
+                emit_lock: Mutex::new(()),
             }),
         }
     }
@@ -500,18 +547,29 @@ impl DownloadProgress {
         self.inner.handler.is_some()
     }
 
+    fn lock_state(&self) -> MutexGuard<'_, DownloadProgressState> {
+        self.inner.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn lock_emit(&self) -> MutexGuard<'_, ()> {
+        self.inner.emit_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Adds to the logical total, returning a handle for advancing completed bytes.
     pub(crate) fn add_expected(&self, total_bytes: u64) -> DownloadProgressFile {
-        self.inner.http_active.store(true, Ordering::Relaxed);
-        self.inner.http_total_bytes.fetch_add(total_bytes, Ordering::Relaxed);
+        let mut state = self.lock_state();
+        state.http.active = true;
+        state.http.total_bytes = state.http.total_bytes.saturating_add(total_bytes);
+        drop(state);
         self.track_file(0)
     }
 
     pub(crate) fn track_file(&self, completed: u64) -> DownloadProgressFile {
         DownloadProgressFile {
-            inner: Arc::new(std::sync::Mutex::new(DownloadProgressFileInner {
+            inner: Arc::new(Mutex::new(DownloadProgressFileInner {
                 progress: self.clone(),
                 completed,
+                reported: completed,
                 started: false,
             })),
         }
@@ -526,77 +584,120 @@ impl DownloadProgress {
         transfer_bytes: u64,
         transfer_bytes_per_sec: Option<f64>,
     ) {
-        self.inner.xet_bytes_completed.store(bytes_completed, Ordering::Relaxed);
-        self.inner.xet_total_bytes.store(total_bytes, Ordering::Relaxed);
-        self.inner
-            .xet_transfer_bytes_completed
-            .store(transfer_bytes_completed, Ordering::Relaxed);
-        self.inner.xet_transfer_bytes.store(transfer_bytes, Ordering::Relaxed);
-        self.inner
-            .bytes_per_sec
-            .store(bytes_per_sec.map_or(f64::NAN.to_bits(), f64::to_bits), Ordering::Relaxed);
-        self.inner
-            .transfer_bytes_per_sec
-            .store(transfer_bytes_per_sec.map_or(f64::NAN.to_bits(), f64::to_bits), Ordering::Relaxed);
+        let mut state = self.lock_state();
+        state.xet = XetProgress {
+            bytes_completed,
+            total_bytes,
+            transfer_bytes_completed,
+            transfer_bytes,
+            rates: TransferRates {
+                bytes_per_sec,
+                transfer_bytes_per_sec,
+            },
+            active: true,
+        };
+    }
+
+    pub(crate) fn finish_xet_report(
+        &self,
+        bytes_completed: u64,
+        total_bytes: u64,
+        bytes_per_sec: Option<f64>,
+        transfer_bytes_completed: u64,
+        transfer_bytes: u64,
+        transfer_bytes_per_sec: Option<f64>,
+    ) {
+        let final_rates = TransferRates {
+            bytes_per_sec,
+            transfer_bytes_per_sec,
+        };
+        let _emit_guard = self.lock_emit();
+        let event = {
+            let mut state = self.lock_state();
+            state.xet = XetProgress {
+                bytes_completed,
+                total_bytes,
+                transfer_bytes_completed,
+                transfer_bytes,
+                rates: TransferRates::default(),
+                active: false,
+            };
+            let snapshot = self.snapshot_locked(&mut state, final_rates);
+            self.clamp_emitted(&mut state, snapshot).into_event()
+        };
+        self.inner.handler.emit(event);
     }
 
     #[cfg(all(test, not(target_family = "wasm")))]
     pub(crate) fn snapshot(&self) -> (u64, u64, u64, u64, Option<f64>, Option<f64>) {
-        fn optional_rate(bits: u64) -> Option<f64> {
-            let rate = f64::from_bits(bits);
-            (!rate.is_nan()).then_some(rate)
-        }
-
+        let mut state = self.lock_state();
+        let xet_rates = if state.xet.active {
+            state.xet.rates
+        } else {
+            TransferRates::default()
+        };
+        let snapshot = self.snapshot_locked(&mut state, xet_rates);
         (
-            self.inner.xet_bytes_completed.load(Ordering::Relaxed)
-                + self.inner.http_bytes_completed.load(Ordering::Relaxed),
-            self.inner.xet_total_bytes.load(Ordering::Relaxed) + self.inner.http_total_bytes.load(Ordering::Relaxed),
-            self.inner.xet_transfer_bytes_completed.load(Ordering::Relaxed)
-                + self.inner.http_transfer_bytes_completed.load(Ordering::Relaxed),
-            self.inner.xet_transfer_bytes.load(Ordering::Relaxed)
-                + self.inner.http_transfer_bytes.load(Ordering::Relaxed),
-            optional_rate(self.inner.bytes_per_sec.load(Ordering::Relaxed)),
-            optional_rate(self.inner.transfer_bytes_per_sec.load(Ordering::Relaxed)),
+            snapshot.bytes_completed,
+            snapshot.total_bytes,
+            snapshot.transfer_bytes_completed,
+            snapshot.transfer_bytes,
+            snapshot.bytes_per_sec,
+            snapshot.transfer_bytes_per_sec,
         )
     }
 
-    fn http_rates(&self, bytes_completed: u64, transfer_bytes_completed: u64) -> (Option<f64>, Option<f64>) {
+    fn snapshot_locked(&self, state: &mut DownloadProgressState, xet_rates: TransferRates) -> AggregateSnapshot {
+        let (http_bytes_per_sec, http_transfer_bytes_per_sec) = self.http_rates(state);
+        AggregateSnapshot {
+            bytes_completed: state.xet.bytes_completed + state.http.bytes_completed,
+            total_bytes: state.xet.total_bytes + state.http.total_bytes,
+            bytes_per_sec: add_rates(xet_rates.bytes_per_sec, http_bytes_per_sec),
+            transfer_bytes_completed: state.xet.transfer_bytes_completed + state.http.transfer_bytes_completed,
+            transfer_bytes: state.xet.transfer_bytes + state.http.transfer_bytes,
+            transfer_bytes_per_sec: add_rates(xet_rates.transfer_bytes_per_sec, http_transfer_bytes_per_sec),
+        }
+    }
+
+    fn http_rates(&self, state: &mut DownloadProgressState) -> (Option<f64>, Option<f64>) {
         #[cfg(target_family = "wasm")]
         {
-            let _ = (bytes_completed, transfer_bytes_completed);
+            let _ = state;
             return (None, None);
         }
         #[cfg(not(target_family = "wasm"))]
         {
-            if !self.inner.http_active.load(Ordering::Relaxed) {
+            if !state.http.active {
                 return (None, None);
             }
-            let mut state = self.inner.rate_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let bytes_completed = state.http.bytes_completed;
+            let transfer_bytes_completed = state.http.transfer_bytes_completed;
+            let rate_state = &mut state.http_rate;
             let now = std::time::Instant::now();
-            let Some(last_emit) = state.last_emit else {
-                state.last_bytes_completed = bytes_completed;
-                state.last_transfer_bytes_completed = transfer_bytes_completed;
-                state.last_emit = Some(now);
+            let Some(last_emit) = rate_state.last_emit else {
+                rate_state.last_bytes_completed = bytes_completed;
+                rate_state.last_transfer_bytes_completed = transfer_bytes_completed;
+                rate_state.last_emit = Some(now);
                 return (None, None);
             };
             let elapsed = now.duration_since(last_emit).as_secs_f64();
             if elapsed <= 0.0 {
                 return (None, None);
             }
-            if bytes_completed < state.last_bytes_completed
-                || transfer_bytes_completed < state.last_transfer_bytes_completed
+            if bytes_completed < rate_state.last_bytes_completed
+                || transfer_bytes_completed < rate_state.last_transfer_bytes_completed
             {
-                state.last_bytes_completed = bytes_completed;
-                state.last_transfer_bytes_completed = transfer_bytes_completed;
-                state.last_emit = Some(now);
+                rate_state.last_bytes_completed = bytes_completed;
+                rate_state.last_transfer_bytes_completed = transfer_bytes_completed;
+                rate_state.last_emit = Some(now);
                 return (None, None);
             }
-            let bytes_rate = (bytes_completed - state.last_bytes_completed) as f64 / elapsed;
+            let bytes_rate = (bytes_completed - rate_state.last_bytes_completed) as f64 / elapsed;
             let transfer_rate =
-                (transfer_bytes_completed.saturating_sub(state.last_transfer_bytes_completed)) as f64 / elapsed;
-            state.last_bytes_completed = bytes_completed;
-            state.last_transfer_bytes_completed = transfer_bytes_completed;
-            state.last_emit = Some(now);
+                (transfer_bytes_completed.saturating_sub(rate_state.last_transfer_bytes_completed)) as f64 / elapsed;
+            rate_state.last_bytes_completed = bytes_completed;
+            rate_state.last_transfer_bytes_completed = transfer_bytes_completed;
+            rate_state.last_emit = Some(now);
             (Some(bytes_rate), Some(transfer_rate))
         }
     }
@@ -606,35 +707,30 @@ impl DownloadProgress {
     }
 
     pub(crate) fn emit(&self) {
-        fn optional_rate(bits: u64) -> Option<f64> {
-            let rate = f64::from_bits(bits);
-            (!rate.is_nan()).then_some(rate)
-        }
+        let _emit_guard = self.lock_emit();
+        let event = {
+            let mut state = self.lock_state();
+            let xet_rates = if state.xet.active {
+                state.xet.rates
+            } else {
+                TransferRates::default()
+            };
+            let snapshot = self.snapshot_locked(&mut state, xet_rates);
+            self.clamp_emitted(&mut state, snapshot).into_event()
+        };
+        self.inner.handler.emit(event);
+    }
 
-        let xet_completed = self.inner.xet_bytes_completed.load(Ordering::Relaxed);
-        let xet_total = self.inner.xet_total_bytes.load(Ordering::Relaxed);
-        let xet_transfer_completed = self.inner.xet_transfer_bytes_completed.load(Ordering::Relaxed);
-        let xet_transfer = self.inner.xet_transfer_bytes.load(Ordering::Relaxed);
-        let http_completed = self.inner.http_bytes_completed.load(Ordering::Relaxed);
-        let http_total = self.inner.http_total_bytes.load(Ordering::Relaxed);
-        let http_transfer_completed = self.inner.http_transfer_bytes_completed.load(Ordering::Relaxed);
-        let http_transfer = self.inner.http_transfer_bytes.load(Ordering::Relaxed);
-        let (http_bytes_per_sec, http_transfer_bytes_per_sec) =
-            self.http_rates(http_completed, http_transfer_completed);
-        let bytes_per_sec =
-            add_rates(optional_rate(self.inner.bytes_per_sec.load(Ordering::Relaxed)), http_bytes_per_sec);
-        let transfer_bytes_per_sec = add_rates(
-            optional_rate(self.inner.transfer_bytes_per_sec.load(Ordering::Relaxed)),
-            http_transfer_bytes_per_sec,
-        );
-        self.inner.handler.emit(DownloadEvent::AggregateProgress {
-            bytes_completed: xet_completed + http_completed,
-            total_bytes: xet_total + http_total,
-            bytes_per_sec,
-            transfer_bytes_completed: xet_transfer_completed + http_transfer_completed,
-            transfer_bytes: xet_transfer + http_transfer,
-            transfer_bytes_per_sec,
-        });
+    fn clamp_emitted(&self, state: &mut DownloadProgressState, snapshot: AggregateSnapshot) -> AggregateSnapshot {
+        let mut clamped = snapshot;
+        if let Some(previous) = state.last_emitted {
+            clamped.bytes_completed = clamped.bytes_completed.max(previous.bytes_completed);
+            clamped.total_bytes = clamped.total_bytes.max(previous.total_bytes);
+            clamped.transfer_bytes_completed = clamped.transfer_bytes_completed.max(previous.transfer_bytes_completed);
+            clamped.transfer_bytes = clamped.transfer_bytes.max(previous.transfer_bytes);
+        }
+        state.last_emitted = Some(clamped);
+        clamped
     }
 }
 
@@ -654,6 +750,7 @@ pub(crate) struct DownloadProgressFile {
 struct DownloadProgressFileInner {
     progress: DownloadProgress,
     completed: u64,
+    reported: u64,
     started: bool,
 }
 
@@ -675,26 +772,24 @@ impl DownloadProgressFile {
         self.lock_inner().started = true;
     }
 
-    pub(crate) fn advance(&self, bytes_completed: u64) {
-        let mut state = self.lock_inner();
-        let previous = state.completed;
-        state.completed = bytes_completed;
-        let progress = state.progress.clone();
-        drop(state);
+    pub(crate) fn advance(&self, bytes_completed: u64) -> u64 {
+        let mut file_state = self.lock_inner();
+        let previous = file_state.completed;
+        file_state.completed = bytes_completed;
+        file_state.reported = file_state.reported.max(bytes_completed);
+        let reported = file_state.reported;
+        let progress = file_state.progress.clone();
+        drop(file_state);
 
-        let (completed, transfer_completed) =
-            &(&progress.inner.http_bytes_completed, &progress.inner.http_transfer_bytes_completed);
+        let mut state = progress.lock_state();
         if bytes_completed >= previous {
-            let delta = bytes_completed - previous;
-            completed.fetch_add(delta, Ordering::Relaxed);
-            transfer_completed.fetch_add(delta, Ordering::Relaxed);
+            state.http.bytes_completed = state.http.bytes_completed.saturating_add(bytes_completed - previous);
         } else {
-            let delta = previous - bytes_completed;
-            completed.fetch_sub(delta, Ordering::Relaxed);
-            transfer_completed.fetch_sub(delta, Ordering::Relaxed);
+            state.http.bytes_completed = state.http.bytes_completed.saturating_sub(previous - bytes_completed);
         }
-        let transfer_total = transfer_completed.load(Ordering::Relaxed);
-        progress.inner.http_transfer_bytes.store(transfer_total, Ordering::Relaxed);
+        state.http.transfer_bytes_completed = state.http.bytes_completed;
+        state.http.transfer_bytes = state.http.bytes_completed;
+        reported
     }
 }
 
@@ -724,6 +819,99 @@ mod tests {
         fn on_progress(&self, event: &ProgressEvent) {
             self.events.lock().unwrap().push(event.clone());
         }
+    }
+
+    #[test]
+    fn concurrent_http_advances_keep_transfer_counters_consistent() {
+        let progress = DownloadProgress::new(&None);
+        let mut threads = Vec::new();
+        for _ in 0..8 {
+            let file = progress.add_expected(1_000);
+            threads.push(std::thread::spawn(move || {
+                for completed in 1..=1_000 {
+                    file.advance(completed);
+                }
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let (completed, _, transfer_completed, transfer_total, _, _) = progress.snapshot();
+        assert_eq!(completed, 8_000);
+        assert_eq!(transfer_completed, 8_000);
+        assert_eq!(transfer_total, 8_000);
+    }
+
+    #[test]
+    fn concurrent_xet_report_emission_is_not_torn() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let handler = Arc::new(RecordingHandler::new());
+        let progress = DownloadProgress::new(&Some(handler.clone().into()));
+        progress.set_xet_report(100, 100, None, 1_000, 1_000, None);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for i in 0..100_000u64 {
+                    if i % 2 == 0 {
+                        progress.set_xet_report(100, 100, None, 1_000, 1_000, None);
+                    } else {
+                        progress.set_xet_report(150, 200, None, 1_500, 2_000, None);
+                    }
+                }
+                done.store(true, Ordering::Relaxed);
+            });
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    progress.emit();
+                }
+            });
+        });
+
+        for event in handler.events() {
+            if let ProgressEvent::Download(DownloadEvent::AggregateProgress {
+                bytes_completed,
+                total_bytes,
+                transfer_bytes_completed,
+                transfer_bytes,
+                ..
+            }) = event
+            {
+                assert!(bytes_completed <= total_bytes, "torn logical: {bytes_completed}/{total_bytes}");
+                assert!(
+                    transfer_bytes_completed <= transfer_bytes,
+                    "torn transfer: {transfer_bytes_completed}/{transfer_bytes}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn finished_xet_rates_are_not_added_to_http_rates() {
+        let handler = Arc::new(RecordingHandler::new());
+        let progress = DownloadProgress::new(&Some(handler.clone().into()));
+        progress.set_xet_report(1_000, 1_000, Some(1e15), 500, 500, Some(1e15));
+        let file = progress.add_expected(10_000);
+        file.advance(100);
+        progress.emit();
+        progress.finish_xet_report(1_000, 1_000, Some(1e15), 500, 500, Some(1e15));
+        file.advance(1_100);
+        progress.emit();
+
+        let events = handler.events();
+        let Some(ProgressEvent::Download(DownloadEvent::AggregateProgress {
+            bytes_per_sec: Some(bytes_per_sec),
+            transfer_bytes_per_sec: Some(transfer_bytes_per_sec),
+            ..
+        })) = events.last()
+        else {
+            panic!("expected aggregate progress with rates");
+        };
+        assert!(*bytes_per_sec > 0.0 && *bytes_per_sec < 1e15, "bytes rate includes stale xet rate: {bytes_per_sec}");
+        assert!(
+            *transfer_bytes_per_sec > 0.0 && *transfer_bytes_per_sec < 1e15,
+            "transfer rate includes stale xet rate: {transfer_bytes_per_sec}"
+        );
     }
 
     #[test]

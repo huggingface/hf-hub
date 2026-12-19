@@ -26,9 +26,7 @@ use url::Url;
 
 use crate::client::HFClient;
 use crate::error::{HFError, HFResult, NotFoundContext};
-#[cfg(not(target_family = "wasm"))]
-use crate::progress::DownloadProgress;
-use crate::progress::{DownloadEvent, EmitEvent, Progress, UploadEvent};
+use crate::progress::{DownloadEvent, DownloadProgress, EmitEvent, Progress, UploadEvent};
 use crate::repository::download::{HFByteStream, wrap_stream_with_progress};
 use crate::retry;
 
@@ -574,7 +572,6 @@ impl HFBucket {
             total_bytes,
         });
         let boxed: HFByteStream = Box::new(Box::pin(stream));
-        #[cfg(not(target_family = "wasm"))]
         let wrapped = {
             let download_progress = DownloadProgress::new(&progress);
             crate::repository::download::wrap_stream_with_download_progress(
@@ -585,8 +582,6 @@ impl HFBucket {
                 download_progress,
             )
         };
-        #[cfg(target_family = "wasm")]
-        let wrapped = wrap_stream_with_progress(boxed, progress, remote_path, total_bytes);
         #[cfg(target_family = "wasm")]
         let wrapped = crate::repository::download::buffer_wasm_stream(wrapped);
         Ok((content_length, wrapped))

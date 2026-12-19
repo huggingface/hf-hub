@@ -444,15 +444,12 @@ impl<T: RepoType> HFRepository<T> {
             total_files: 1,
             total_bytes,
         });
-        #[cfg(not(target_family = "wasm"))]
         let wrapped = if !is_xet {
             let download_progress = DownloadProgress::new(&params.progress);
             wrap_stream_with_download_progress(stream, params.progress, params.filename, total_bytes, download_progress)
         } else {
             wrap_stream_with_progress(stream, params.progress, params.filename, total_bytes)
         };
-        #[cfg(target_family = "wasm")]
-        let wrapped = wrap_stream_with_progress(stream, params.progress, params.filename, total_bytes);
         #[cfg(target_family = "wasm")]
         let wrapped = buffer_wasm_stream(wrapped);
         Ok((content_length, wrapped))
@@ -513,12 +510,12 @@ impl<T: RepoType> HFRepository<T> {
                     buffer.len() as u64
                 };
                 bytes_received.store(bytes_completed, Ordering::Relaxed);
-                file_progress.advance(bytes_completed);
+                let reported = file_progress.advance(bytes_completed);
                 file_progress.emit();
                 params.progress.emit(DownloadEvent::Progress {
                     files: vec![FileProgress {
                         filename: params.filename.clone(),
-                        bytes_completed,
+                        bytes_completed: reported,
                         total_bytes: total,
                         status: FileStatus::InProgress,
                     }],
@@ -1528,12 +1525,12 @@ async fn stream_response_to_file_with_progress(
         let chunk = chunk?;
         file.write_all(&chunk)?;
         let bytes_completed = bytes_written.fetch_add(chunk.len() as u64, Ordering::Relaxed) + chunk.len() as u64;
-        file_progress.advance(bytes_completed);
+        let reported = file_progress.advance(bytes_completed);
         file_progress.emit();
         handler.emit(DownloadEvent::Progress {
             files: vec![FileProgress {
                 filename: filename.to_string(),
-                bytes_completed,
+                bytes_completed: reported,
                 total_bytes,
                 status: FileStatus::InProgress,
             }],
@@ -1634,7 +1631,6 @@ pub(crate) fn wrap_stream_with_progress(
     wrap_stream_inner(stream, progress, filename, total_bytes, Box::new(|_| {}))
 }
 
-#[cfg(not(target_family = "wasm"))]
 pub(crate) fn wrap_stream_with_download_progress(
     stream: HFByteStream,
     progress: Option<Progress>,
@@ -1650,7 +1646,7 @@ pub(crate) fn wrap_stream_with_download_progress(
         filename,
         total_bytes,
         Box::new(move |completed| {
-            file_progress.advance(completed);
+            let _ = file_progress.advance(completed);
             file_progress.emit();
         }),
     )
@@ -1970,19 +1966,7 @@ mod tests {
             .filter(|event| matches!(event, ProgressEvent::Download(DownloadEvent::Start { .. })))
             .count();
         assert_eq!(start_count, 1, "snapshot should emit a single Start, got {events:?}");
-        let aggregate: Vec<_> = events
-            .iter()
-            .filter_map(|event| match event {
-                ProgressEvent::Download(DownloadEvent::AggregateProgress {
-                    bytes_completed,
-                    total_bytes,
-                    transfer_bytes_completed,
-                    transfer_bytes,
-                    ..
-                }) => Some((*bytes_completed, *total_bytes, *transfer_bytes_completed, *transfer_bytes)),
-                _ => None,
-            })
-            .collect();
+        let aggregate = aggregate_progress(&events);
         assert!(!aggregate.is_empty(), "expected AggregateProgress events, got {events:?}");
         let (completed, total, transfer_completed, transfer_total) = *aggregate.last().unwrap();
         assert_eq!((completed, total), (7, 7));
@@ -2051,19 +2035,7 @@ mod tests {
         assert_eq!(std::fs::read(path).unwrap(), b"0123456789");
 
         let events = handler.0.lock().unwrap();
-        let aggregate: Vec<_> = events
-            .iter()
-            .filter_map(|event| match event {
-                ProgressEvent::Download(DownloadEvent::AggregateProgress {
-                    bytes_completed,
-                    total_bytes,
-                    transfer_bytes_completed,
-                    transfer_bytes,
-                    ..
-                }) => Some((*bytes_completed, *total_bytes, *transfer_bytes_completed, *transfer_bytes)),
-                _ => None,
-            })
-            .collect();
+        let aggregate = aggregate_progress(&events);
         assert!(!aggregate.is_empty(), "expected AggregateProgress events, got {events:?}");
         let (completed, total, transfer_completed, transfer_total) = *aggregate.last().unwrap();
         assert_eq!((completed, total), (10, 10));
@@ -2776,6 +2748,65 @@ mod tests {
 
         assert_eq!(std::fs::read(result.expect("download starts over after the drop")).unwrap(), FLAKY_BODY);
         assert_ranges(&get_ranges, &[None, Some("5-")]);
+    }
+
+    #[tokio::test]
+    async fn ignored_range_restarts_keep_aggregate_progress_monotonic() {
+        let (endpoint, _) = start_flaky_file_server(cut_then_ignore_range).await;
+        let progress = Arc::new(RecordingProgress::default());
+        let bytes = flaky_client(&endpoint)
+            .model("owner", "repo")
+            .download_file_to_bytes()
+            .filename("model.bin")
+            .progress(Progress::from(Arc::clone(&progress)))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), FLAKY_BODY);
+
+        let events = progress.0.lock().unwrap();
+        let aggregate = aggregate_progress(&events);
+        assert!(!aggregate.is_empty(), "expected aggregate progress");
+        assert!(
+            aggregate.windows(2).all(|pair| pair[1].0 >= pair[0].0),
+            "aggregate bytes went backwards: {aggregate:?}"
+        );
+        let (completed, total, transfer_completed, transfer_total) = *aggregate.last().unwrap();
+        assert_eq!((completed, total), (FLAKY_BODY.len() as u64, FLAKY_BODY.len() as u64));
+        assert_eq!((transfer_completed, transfer_total), (FLAKY_BODY.len() as u64, FLAKY_BODY.len() as u64));
+        for event in events.iter() {
+            if let ProgressEvent::Download(DownloadEvent::Progress { files }) = event {
+                for file in files {
+                    assert!(file.bytes_completed <= file.total_bytes);
+                }
+            }
+        }
+        let per_file: Vec<u64> = events
+            .iter()
+            .filter_map(|event| match event {
+                ProgressEvent::Download(DownloadEvent::Progress { files }) => {
+                    files.first().map(|file| file.bytes_completed)
+                },
+                _ => None,
+            })
+            .collect();
+        assert!(per_file.windows(2).all(|pair| pair[1] >= pair[0]), "per-file bytes went backwards: {per_file:?}");
+    }
+
+    fn aggregate_progress(events: &[ProgressEvent]) -> Vec<(u64, u64, u64, u64)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                ProgressEvent::Download(DownloadEvent::AggregateProgress {
+                    bytes_completed,
+                    total_bytes,
+                    transfer_bytes_completed,
+                    transfer_bytes,
+                    ..
+                }) => Some((*bytes_completed, *total_bytes, *transfer_bytes_completed, *transfer_bytes)),
+                _ => None,
+            })
+            .collect()
     }
 
     #[tokio::test]

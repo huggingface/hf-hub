@@ -690,7 +690,7 @@ impl<T: RepoType> HFRepository<T> {
         let result = group.finish().await;
         poll_handle.abort_and_join().await;
         let report = result.map_err(|e| HFError::xet(XetOperation::Download, e))?;
-        download_progress.set_xet_report(
+        download_progress.finish_xet_report(
             report.progress.total_bytes_completed,
             report.progress.total_bytes,
             report.progress.total_bytes_completion_rate,
@@ -698,7 +698,6 @@ impl<T: RepoType> HFRepository<T> {
             report.progress.total_transfer_bytes,
             report.progress.total_transfer_bytes_completion_rate,
         );
-        download_progress.emit();
         emit_remaining_completes(download_progress, &tracked);
 
         Ok(dest_path)
@@ -767,7 +766,7 @@ impl<T: RepoType> HFRepository<T> {
         let result = group.finish().await;
         poll_handle.abort_and_join().await;
         let report = result.map_err(|e| HFError::xet(XetOperation::Download, e))?;
-        download_progress.set_xet_report(
+        download_progress.finish_xet_report(
             report.progress.total_bytes_completed,
             report.progress.total_bytes,
             report.progress.total_bytes_completion_rate,
@@ -775,7 +774,6 @@ impl<T: RepoType> HFRepository<T> {
             report.progress.total_transfer_bytes,
             report.progress.total_transfer_bytes_completion_rate,
         );
-        download_progress.emit();
         emit_remaining_completes(download_progress, &tracked);
 
         std::fs::rename(&incomplete_path, path)?;
@@ -853,7 +851,7 @@ impl<T: RepoType> HFRepository<T> {
         let result = group.finish().await;
         poll_handle.abort_and_join().await;
         let report = result.map_err(|e| HFError::xet(XetOperation::BatchDownload, e))?;
-        download_progress.set_xet_report(
+        download_progress.finish_xet_report(
             report.progress.total_bytes_completed,
             report.progress.total_bytes,
             report.progress.total_bytes_completion_rate,
@@ -861,7 +859,6 @@ impl<T: RepoType> HFRepository<T> {
             report.progress.total_transfer_bytes,
             report.progress.total_transfer_bytes_completion_rate,
         );
-        download_progress.emit();
         emit_remaining_completes(download_progress, &tracked);
 
         for (incomplete, final_path) in &incomplete_paths {
@@ -998,7 +995,7 @@ impl crate::buckets::HFBucket {
         let result = group.finish().await;
         poll_handle.abort_and_join().await;
         let report = result.map_err(|e| HFError::xet(XetOperation::BucketBatchDownload, e))?;
-        download_progress.set_xet_report(
+        download_progress.finish_xet_report(
             report.progress.total_bytes_completed,
             report.progress.total_bytes,
             report.progress.total_bytes_completion_rate,
@@ -1006,7 +1003,6 @@ impl crate::buckets::HFBucket {
             report.progress.total_transfer_bytes,
             report.progress.total_transfer_bytes_completion_rate,
         );
-        download_progress.emit();
         emit_remaining_completes(download_progress, &tracked);
 
         for (incomplete, final_path) in &incomplete_paths {
