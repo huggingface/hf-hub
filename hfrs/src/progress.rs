@@ -21,12 +21,12 @@ struct ProgressState {
     /// when `total_files == 1`. Kept separate from `aggregate_bar` so per-file
     /// Complete/InProgress updates never clobber the aggregate position.
     single_file_bar: Option<ProgressBar>,
-    /// Aggregate byte bar driven exclusively by `AggregateProgress` events
-    /// (xet). Never touched by per-file events.
+    /// Aggregate byte bar driven exclusively by `AggregateProgress` events.
+    /// Never touched by per-file events.
     aggregate_bar: Option<ProgressBar>,
-    /// Xet fetched-bytes bar, created alongside `aggregate_bar`. Shows bytes and rate only:
+    /// Fetched-bytes bar, created alongside `aggregate_bar`. Shows bytes and rate only:
     /// xet discovers transfer totals incrementally, so there is no stable denominator.
-    /// Plain HTTP files in a mixed batch are not counted here.
+    /// Plain HTTP bytes are included when the batch mixes HTTP and xet files.
     download_transfer_bar: Option<ProgressBar>,
     file_bars: HashMap<String, ProgressBar>,
     download_queue: VecDeque<(String, u64)>,

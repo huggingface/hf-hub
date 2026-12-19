@@ -43,7 +43,7 @@ use super::{HFRepository, RepoTreeEntry, RepoType};
 #[cfg(not(target_family = "wasm"))]
 use crate::cache::storage as cache;
 use crate::error::{HFError, HFResult};
-use crate::progress::{DownloadEvent, EmitEvent, FileProgress, FileStatus, Progress};
+use crate::progress::{DownloadEvent, DownloadProgress, EmitEvent, FileProgress, FileStatus, Progress};
 use crate::{constants, retry};
 
 /// Boxed byte stream returned by [`HFRepository::download_file_stream`].
@@ -64,6 +64,8 @@ struct DownloadFileParams {
     force_download: bool,
     local_files_only: bool,
     progress: Option<Progress>,
+    download_progress: DownloadProgress,
+    emit_start: bool,
 }
 
 /// Where a download's bytes come from, resolved once per download.
@@ -316,11 +318,13 @@ impl<T: RepoType> HFRepository<T> {
         filename: &str,
         expected_size: Option<u64>,
         progress: &Option<Progress>,
+        download_progress: &DownloadProgress,
     ) -> HFResult<()> {
         let headers = self.hf_client.auth_headers();
         let file_size = expected_size.unwrap_or(0);
+        let _ = download_progress.add_expected(file_size);
         let bytes_written = AtomicU64::new(0);
-        let started = AtomicBool::new(false);
+        let file_progress = download_progress.track_file(0);
         retry::resume_on_body_error(self.hf_client.retry_config(), &bytes_written, || async {
             let resume_from = bytes_written.load(Ordering::Relaxed);
             if resume_from > 0 && Some(resume_from) == expected_size {
@@ -334,14 +338,15 @@ impl<T: RepoType> HFRepository<T> {
             file.set_len(offset)?;
             file.seek(SeekFrom::Start(offset))?;
             bytes_written.store(offset, Ordering::Relaxed);
+            let file_progress = file_progress.clone();
             stream_response_to_file_with_progress(
                 response,
                 file,
                 progress,
                 filename,
                 file_size,
-                &started,
                 &bytes_written,
+                &file_progress,
             )
             .await
         })
@@ -411,16 +416,19 @@ impl<T: RepoType> HFRepository<T> {
         &self,
         params: DownloadFileStreamParams,
     ) -> HFResult<(Option<u64>, HFByteStream)> {
-        let (content_length, stream) = match self.resolve_download_source(&params).await? {
+        let download_source = self.resolve_download_source(&params).await?;
+        #[cfg_attr(target_family = "wasm", allow(unused_variables))]
+        let is_xet = matches!(download_source, DownloadSource::Xet { .. });
+        let (content_length, stream) = match download_source {
             DownloadSource::Xet { content_length, stream } => (content_length, stream),
-            DownloadSource::Http { url } => {
+            DownloadSource::Http { ref url } => {
                 let headers = self.hf_client.auth_headers();
                 let (response, _) = self
-                    .resumed_get(&url, &headers, &params.filename, params.range.as_ref(), 0)
+                    .resumed_get(url, &headers, &params.filename, params.range.as_ref(), 0)
                     .await?;
                 let content_length = extract_file_size(&response);
                 let stream = self.resuming_http_stream(
-                    url,
+                    url.clone(),
                     headers,
                     params.filename.clone(),
                     params.range.clone(),
@@ -436,7 +444,12 @@ impl<T: RepoType> HFRepository<T> {
             total_files: 1,
             total_bytes,
         });
-        let wrapped = wrap_stream_with_progress(stream, params.progress, params.filename, total_bytes);
+        let wrapped = if !is_xet {
+            let download_progress = DownloadProgress::new(&params.progress);
+            wrap_stream_with_download_progress(stream, params.progress, params.filename, total_bytes, download_progress)
+        } else {
+            wrap_stream_with_progress(stream, params.progress, params.filename, total_bytes)
+        };
         #[cfg(target_family = "wasm")]
         let wrapped = buffer_wasm_stream(wrapped);
         Ok((content_length, wrapped))
@@ -462,6 +475,8 @@ impl<T: RepoType> HFRepository<T> {
         let total_bytes = AtomicU64::new(0);
         let expected_size = Mutex::new(None);
         let started = AtomicBool::new(false);
+        let download_progress = DownloadProgress::new(&params.progress);
+        let file_progress = download_progress.track_file(0);
         retry::resume_on_body_error(self.hf_client.retry_config(), &bytes_received, || async {
             let resume_from = bytes_received.load(Ordering::Relaxed);
             if resume_from > 0 && Some(resume_from) == *expected_size.lock().unwrap_or_else(PoisonError::into_inner) {
@@ -475,6 +490,7 @@ impl<T: RepoType> HFRepository<T> {
                 *expected_size.lock().unwrap_or_else(PoisonError::into_inner) = size;
                 let total = size.unwrap_or(0);
                 total_bytes.store(total, Ordering::Relaxed);
+                let _ = download_progress.add_expected(total);
                 params.progress.emit(DownloadEvent::Start {
                     total_files: 1,
                     total_bytes: total,
@@ -483,6 +499,7 @@ impl<T: RepoType> HFRepository<T> {
             let total = total_bytes.load(Ordering::Relaxed);
             buffer.lock().unwrap_or_else(PoisonError::into_inner).truncate(offset as usize);
             bytes_received.store(offset, Ordering::Relaxed);
+            file_progress.advance(offset);
 
             let mut stream = response.bytes_stream();
             while let Some(chunk) = stream.next().await {
@@ -493,10 +510,12 @@ impl<T: RepoType> HFRepository<T> {
                     buffer.len() as u64
                 };
                 bytes_received.store(bytes_completed, Ordering::Relaxed);
+                let reported = file_progress.advance(bytes_completed);
+                file_progress.emit();
                 params.progress.emit(DownloadEvent::Progress {
                     files: vec![FileProgress {
                         filename: params.filename.clone(),
-                        bytes_completed,
+                        bytes_completed: reported,
                         total_bytes: total,
                         status: FileStatus::InProgress,
                     }],
@@ -545,10 +564,12 @@ impl<T: RepoType> HFRepository<T> {
             extract_file_size(&head_response).unwrap_or(0)
         };
 
-        params.progress.emit(DownloadEvent::Start {
-            total_files: 1,
-            total_bytes: file_size,
-        });
+        if params.emit_start {
+            params.progress.emit(DownloadEvent::Start {
+                total_files: 1,
+                total_bytes: file_size,
+            });
+        }
 
         if has_xet_hash {
             let local_dir = params.local_dir.as_ref().unwrap();
@@ -559,7 +580,7 @@ impl<T: RepoType> HFRepository<T> {
                     local_dir,
                     &head_response,
                     file_size,
-                    &params.progress,
+                    &params.download_progress,
                 )
                 .await;
         }
@@ -573,6 +594,7 @@ impl<T: RepoType> HFRepository<T> {
             &params.filename,
             extract_file_size(&head_response),
             &params.progress,
+            &params.download_progress,
         )
         .await?;
         params.progress.emit(DownloadEvent::Progress {
@@ -771,10 +793,12 @@ impl<T: RepoType> HFRepository<T> {
         let commit_hash =
             commit_hash.ok_or_else(|| HFError::malformed_response_at("missing X-Repo-Commit header", url.clone()))?;
 
-        params.progress.emit(DownloadEvent::Start {
-            total_files: 1,
-            total_bytes: file_size,
-        });
+        if params.emit_start {
+            params.progress.emit(DownloadEvent::Start {
+                total_files: 1,
+                total_bytes: file_size,
+            });
+        }
 
         let snapshot_path = cache::snapshot_path(cache_dir, repo_folder, &commit_hash, &params.filename);
         if snapshot_path.exists() && !force_download {
@@ -826,7 +850,7 @@ impl<T: RepoType> HFRepository<T> {
                     &xet_hash,
                     xet_file_size?,
                     &blob,
-                    &params.progress,
+                    &params.download_progress,
                 )
                 .await?;
             }
@@ -896,8 +920,15 @@ impl<T: RepoType> HFRepository<T> {
             std::fs::create_dir_all(parent)?;
         }
 
-        self.http_download_to_file(&url, &incomplete_path, &params.filename, http_file_size, &params.progress)
-            .await?;
+        self.http_download_to_file(
+            &url,
+            &incomplete_path,
+            &params.filename,
+            http_file_size,
+            &params.progress,
+            &params.download_progress,
+        )
+        .await?;
         params.progress.emit(DownloadEvent::Progress {
             files: vec![FileProgress {
                 filename: params.filename.clone(),
@@ -1105,6 +1136,7 @@ impl<T: RepoType> HFRepository<T> {
             total_files,
             total_bytes,
         });
+        let download_progress = DownloadProgress::new(&params.progress);
         if !cached_filenames.is_empty() {
             params.progress.emit(DownloadEvent::Progress {
                 files: cached_filenames
@@ -1166,7 +1198,7 @@ impl<T: RepoType> HFRepository<T> {
                         filename: m.filename.clone(),
                     });
                 }
-                self.xet_download_batch(&commit_hash, &batch_files, &params.progress).await?;
+                self.xet_download_batch(&commit_hash, &batch_files, &download_progress).await?;
                 Ok(())
             };
 
@@ -1177,6 +1209,7 @@ impl<T: RepoType> HFRepository<T> {
                 params.force_download,
                 Some(local_dir.clone()),
                 &params.progress,
+                &download_progress,
             );
             let non_xet_fut = async {
                 download_concurrently(self, &non_xet_dl_params, max_workers).await?;
@@ -1320,7 +1353,7 @@ impl<T: RepoType> HFRepository<T> {
                     files: locked_cached_progress,
                 });
             }
-            self.xet_download_batch(&commit_hash, &batch_files, &params.progress).await?;
+            self.xet_download_batch(&commit_hash, &batch_files, &download_progress).await?;
 
             for (etag, new_blob, metas) in pending_groups {
                 let lock = locks
@@ -1355,6 +1388,7 @@ impl<T: RepoType> HFRepository<T> {
             params.force_download,
             None,
             &params.progress,
+            &download_progress,
         );
         let non_xet_fut = async {
             download_concurrently(self, &non_xet_dl_params, max_workers).await?;
@@ -1428,6 +1462,7 @@ fn build_download_params(
     force_download: bool,
     local_dir: Option<PathBuf>,
     progress: &Option<Progress>,
+    download_progress: &DownloadProgress,
 ) -> Vec<DownloadFileParams> {
     filenames
         .iter()
@@ -1438,6 +1473,8 @@ fn build_download_params(
             force_download,
             local_files_only: false,
             progress: progress.clone(),
+            download_progress: download_progress.clone(),
+            emit_start: false,
         })
         .collect()
 }
@@ -1467,12 +1504,13 @@ async fn stream_response_to_file_with_progress(
     handler: &Option<Progress>,
     filename: &str,
     total_bytes: u64,
-    started: &AtomicBool,
     bytes_written: &AtomicU64,
+    file_progress: &crate::progress::DownloadProgressFile,
 ) -> HFResult<()> {
     let mut stream = response.bytes_stream();
 
-    if !started.swap(true, Ordering::Relaxed) {
+    if !file_progress.is_started() {
+        file_progress.mark_started();
         handler.emit(DownloadEvent::Progress {
             files: vec![FileProgress {
                 filename: filename.to_string(),
@@ -1487,10 +1525,12 @@ async fn stream_response_to_file_with_progress(
         let chunk = chunk?;
         file.write_all(&chunk)?;
         let bytes_completed = bytes_written.fetch_add(chunk.len() as u64, Ordering::Relaxed) + chunk.len() as u64;
+        let reported = file_progress.advance(bytes_completed);
+        file_progress.emit();
         handler.emit(DownloadEvent::Progress {
             files: vec![FileProgress {
                 filename: filename.to_string(),
-                bytes_completed,
+                bytes_completed: reported,
                 total_bytes,
                 status: FileStatus::InProgress,
             }],
@@ -1588,37 +1628,72 @@ pub(crate) fn wrap_stream_with_progress(
     filename: String,
     total_bytes: u64,
 ) -> HFByteStream {
+    wrap_stream_inner(stream, progress, filename, total_bytes, Box::new(|_| {}))
+}
+
+pub(crate) fn wrap_stream_with_download_progress(
+    stream: HFByteStream,
+    progress: Option<Progress>,
+    filename: String,
+    total_bytes: u64,
+    download_progress: DownloadProgress,
+) -> HFByteStream {
+    let _ = download_progress.add_expected(total_bytes);
+    let file_progress = download_progress.track_file(0);
+    wrap_stream_inner(
+        stream,
+        progress,
+        filename,
+        total_bytes,
+        Box::new(move |completed| {
+            let _ = file_progress.advance(completed);
+            file_progress.emit();
+        }),
+    )
+}
+
+fn wrap_stream_inner(
+    stream: HFByteStream,
+    progress: Option<Progress>,
+    filename: String,
+    total_bytes: u64,
+    on_chunk: Box<dyn FnMut(u64) + Send>,
+) -> HFByteStream {
     if progress.is_none() {
         return stream;
     }
-    let wrapped = futures::stream::unfold((stream, 0u64, false), move |(mut inner, bytes_completed, ended)| {
-        let progress = progress.clone();
-        let filename = filename.clone();
-        async move {
-            if ended {
-                return None;
+    let wrapped = futures::stream::unfold(
+        (stream, 0u64, false, on_chunk),
+        move |(mut inner, bytes_completed, ended, mut on_chunk)| {
+            let progress = progress.clone();
+            let filename = filename.clone();
+            async move {
+                if ended {
+                    return None;
+                }
+                match inner.next().await {
+                    Some(Ok(chunk)) => {
+                        let bytes_completed = bytes_completed + chunk.len() as u64;
+                        on_chunk(bytes_completed);
+                        progress.emit(DownloadEvent::Progress {
+                            files: vec![FileProgress {
+                                filename,
+                                bytes_completed,
+                                total_bytes,
+                                status: FileStatus::InProgress,
+                            }],
+                        });
+                        Some((Ok(chunk), (inner, bytes_completed, false, on_chunk)))
+                    },
+                    Some(Err(e)) => Some((Err(e), (inner, bytes_completed, true, on_chunk))),
+                    None => {
+                        progress.emit(DownloadEvent::Complete);
+                        None
+                    },
+                }
             }
-            match inner.next().await {
-                Some(Ok(chunk)) => {
-                    let bytes_completed = bytes_completed + chunk.len() as u64;
-                    progress.emit(DownloadEvent::Progress {
-                        files: vec![FileProgress {
-                            filename,
-                            bytes_completed,
-                            total_bytes,
-                            status: FileStatus::InProgress,
-                        }],
-                    });
-                    Some((Ok(chunk), (inner, bytes_completed, false)))
-                },
-                Some(Err(e)) => Some((Err(e), (inner, bytes_completed, true))),
-                None => {
-                    progress.emit(DownloadEvent::Complete);
-                    None
-                },
-            }
-        }
-    });
+        },
+    );
     Box::new(Box::pin(wrapped))
 }
 
@@ -1839,6 +1914,66 @@ mod tests {
         assert!(!local_dir.exists());
     }
 
+    fn http_file_routes(name: &str, size: usize) -> Vec<(String, String)> {
+        let head = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {{endpoint}}/cdn/{name}\r\nX-Repo-Commit: {TEST_COMMIT}\r\nX-Linked-Etag: \"etag-{name}\"\r\nX-Linked-Size: {size}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let body = "x".repeat(size);
+        let get = format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n{body}");
+        let resolve_head = format!("HEAD /owner/repo/resolve/{TEST_COMMIT}/{name} HTTP/1.1");
+        let resolve_get = format!("GET /owner/repo/resolve/{TEST_COMMIT}/{name} HTTP/1.1");
+        let cdn_get = format!("GET /cdn/{name} HTTP/1.1");
+        vec![(resolve_head, head.clone()), (resolve_get, head), (cdn_get, get)]
+    }
+
+    #[tokio::test]
+    async fn snapshot_http_downloads_emit_combined_aggregate_progress() {
+        let listing = r#"[{"type":"file","oid":"a","size":3,"path":"config.json"},{"type":"file","oid":"b","size":4,"path":"data.txt"}]"#;
+        let tree_response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{listing}",
+            listing.len()
+        );
+        let tree_request = format!("GET /api/models/owner/repo/tree/{TEST_COMMIT}?recursive=true HTTP/1.1");
+        let mut routes = vec![(tree_request, tree_response)];
+        routes.extend(http_file_routes("config.json", 3));
+        routes.extend(http_file_routes("data.txt", 4));
+        let (hub, server) =
+            mock_hub(&routes.iter().map(|(req, res)| (req.as_str(), res.as_str())).collect::<Vec<_>>()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let client = HFClientBuilder::new()
+            .endpoint(hub.endpoint())
+            .retry_max_attempts(0)
+            .build()
+            .unwrap();
+        let handler = Arc::new(RecordingProgress::default());
+
+        client
+            .model("owner", "repo")
+            .snapshot_download()
+            .revision(TEST_COMMIT)
+            .local_dir(dir.path().to_path_buf())
+            .progress(handler.clone())
+            .send()
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(std::fs::read(dir.path().join("config.json")).unwrap(), b"xxx");
+        assert_eq!(std::fs::read(dir.path().join("data.txt")).unwrap(), b"xxxx");
+
+        let events = handler.0.lock().unwrap();
+        let start_count = events
+            .iter()
+            .filter(|event| matches!(event, ProgressEvent::Download(DownloadEvent::Start { .. })))
+            .count();
+        assert_eq!(start_count, 1, "snapshot should emit a single Start, got {events:?}");
+        let aggregate = aggregate_progress(&events);
+        assert!(!aggregate.is_empty(), "expected AggregateProgress events, got {events:?}");
+        let (completed, total, transfer_completed, transfer_total) = *aggregate.last().unwrap();
+        assert_eq!((completed, total), (7, 7));
+        assert_eq!((transfer_completed, transfer_total), (7, 7));
+        assert!(matches!(events.last(), Some(ProgressEvent::Download(DownloadEvent::Complete))));
+    }
+
     #[tokio::test]
     async fn snapshot_download_rejects_traversal_in_the_repo_listing() {
         let listing = r#"[{"type":"file","oid":"x","size":3,"path":"config.json"},{"type":"file","oid":"y","size":3,"path":"../escape.txt"}]"#;
@@ -1864,6 +1999,48 @@ mod tests {
             "{result:?}"
         );
         assert!(!sandbox.path().join("escape.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn http_download_emits_aggregate_progress_with_transfer_bytes() {
+        let redirect = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {{endpoint}}/cdn/model.bin\r\nX-Repo-Commit: {TEST_COMMIT}\r\nX-Linked-Etag: \"{TEST_ETAG}\"\r\nX-Linked-Size: 10\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let (hub, server) = mock_hub(&[
+            ("HEAD /owner/repo/resolve/main/model.bin HTTP/1.1", &redirect),
+            ("GET /owner/repo/resolve/main/model.bin HTTP/1.1", &redirect),
+            (
+                "GET /cdn/model.bin HTTP/1.1",
+                "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789",
+            ),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let client = HFClientBuilder::new()
+            .endpoint(hub.endpoint())
+            .cache_dir(dir.path())
+            .retry_max_attempts(0)
+            .build()
+            .unwrap();
+        let handler = Arc::new(RecordingProgress::default());
+        let path = client
+            .model("owner", "repo")
+            .download_file()
+            .filename("model.bin")
+            .progress(handler.clone())
+            .send()
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(std::fs::read(path).unwrap(), b"0123456789");
+
+        let events = handler.0.lock().unwrap();
+        let aggregate = aggregate_progress(&events);
+        assert!(!aggregate.is_empty(), "expected AggregateProgress events, got {events:?}");
+        let (completed, total, transfer_completed, transfer_total) = *aggregate.last().unwrap();
+        assert_eq!((completed, total), (10, 10));
+        assert_eq!((transfer_completed, transfer_total), (10, 10));
+        assert!(matches!(events.last(), Some(ProgressEvent::Download(DownloadEvent::Complete))));
     }
 
     #[tokio::test]
@@ -2574,6 +2751,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ignored_range_restarts_keep_aggregate_progress_monotonic() {
+        let (endpoint, _) = start_flaky_file_server(cut_then_ignore_range).await;
+        let progress = Arc::new(RecordingProgress::default());
+        let bytes = flaky_client(&endpoint)
+            .model("owner", "repo")
+            .download_file_to_bytes()
+            .filename("model.bin")
+            .progress(Progress::from(Arc::clone(&progress)))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), FLAKY_BODY);
+
+        let events = progress.0.lock().unwrap();
+        let aggregate = aggregate_progress(&events);
+        assert!(!aggregate.is_empty(), "expected aggregate progress");
+        assert!(
+            aggregate.windows(2).all(|pair| pair[1].0 >= pair[0].0),
+            "aggregate bytes went backwards: {aggregate:?}"
+        );
+        let (completed, total, transfer_completed, transfer_total) = *aggregate.last().unwrap();
+        assert_eq!((completed, total), (FLAKY_BODY.len() as u64, FLAKY_BODY.len() as u64));
+        assert_eq!((transfer_completed, transfer_total), (FLAKY_BODY.len() as u64, FLAKY_BODY.len() as u64));
+        for event in events.iter() {
+            if let ProgressEvent::Download(DownloadEvent::Progress { files }) = event {
+                for file in files {
+                    assert!(file.bytes_completed <= file.total_bytes);
+                }
+            }
+        }
+        let per_file: Vec<u64> = events
+            .iter()
+            .filter_map(|event| match event {
+                ProgressEvent::Download(DownloadEvent::Progress { files }) => {
+                    files.first().map(|file| file.bytes_completed)
+                },
+                _ => None,
+            })
+            .collect();
+        assert!(per_file.windows(2).all(|pair| pair[1] >= pair[0]), "per-file bytes went backwards: {per_file:?}");
+    }
+
+    fn aggregate_progress(events: &[ProgressEvent]) -> Vec<(u64, u64, u64, u64)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                ProgressEvent::Download(DownloadEvent::AggregateProgress {
+                    bytes_completed,
+                    total_bytes,
+                    transfer_bytes_completed,
+                    transfer_bytes,
+                    ..
+                }) => Some((*bytes_completed, *total_bytes, *transfer_bytes_completed, *transfer_bytes)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
     async fn download_to_bytes_starts_over_when_range_is_ignored() {
         let (endpoint, get_ranges) = start_flaky_file_server(cut_then_ignore_range).await;
 
@@ -2826,7 +3062,9 @@ impl<T: RepoType> HFRepository<T> {
             revision,
             force_download,
             local_files_only,
+            download_progress: DownloadProgress::new(&progress),
             progress,
+            emit_start: true,
         }))
         .await
     }
