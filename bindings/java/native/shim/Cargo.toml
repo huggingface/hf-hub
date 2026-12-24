@@ -1,0 +1,20 @@
+[package]
+name = "nb_hf_hub"
+version = "0.1.0"
+edition = "2021"
+[lib]
+name = "nb_hf_hub"
+crate-type = ["cdylib", "staticlib"]
+[profile.release]
+opt-level = 2
+lto = false
+codegen-units = 8
+debug = false
+strip = true
+# hf-hub 1.1.0 (this repo, hf-hub/). The crate has NO safetensors crate dependency
+# (see ../../../../hf-hub/Cargo.toml): SafeTensorsInfo is a serde DTO for the Hub
+# API JSON {"parameters":{dtype:count},"total":N}. The Java safetensors *file-format*
+# audit (SafetensorsFormat050) pins the official safetensors 0.5.0 specification.
+[dependencies]
+hf-hub = { path = "../../../../hf-hub", package = "hf-hub", features = ["blocking"] }
+[workspace]
