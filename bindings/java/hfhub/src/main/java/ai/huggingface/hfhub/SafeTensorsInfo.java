@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbSafeTensorsInfo. Do not edit. */
-public final class SafeTensorsInfo implements AutoCloseable {
-    private long address;
+public final class SafeTensorsInfo extends NativeHandle {
 
-    public SafeTensorsInfo(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static SafeTensorsInfo wrap(long address) {
-        return address == 0L ? null : new SafeTensorsInfo(address);
-    }
 
     public long get_total() {
         return Hfhub_jniNative.nb_safetensorsinfo_get_total(address);
@@ -23,13 +14,13 @@ public final class SafeTensorsInfo implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public long get_parameters() { throw new UnsupportedOperationException("SafeTensorsInfo.get_parameters has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_safetensorsinfo_delete(address);
-            address = 0L;
-        }
+
+    public SafeTensorsInfo(long address) { super(address); }
+
+    static SafeTensorsInfo wrap(long address) {
+        return address == 0L ? null : new SafeTensorsInfo(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_safetensorsinfo_delete(address); }
 }

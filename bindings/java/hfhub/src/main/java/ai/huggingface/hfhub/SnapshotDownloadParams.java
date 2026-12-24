@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbSnapshotDownloadParams. Do not edit. */
-public final class SnapshotDownloadParams implements AutoCloseable {
-    private long address;
+public final class SnapshotDownloadParams extends NativeHandle {
 
-    public SnapshotDownloadParams(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static SnapshotDownloadParams wrap(long address) {
-        return address == 0L ? null : new SnapshotDownloadParams(address);
-    }
 
     public String get_revision() {
         return Hfhub_jniNative.nb_snapshotdownloadparams_get_revision(address);
@@ -44,13 +35,13 @@ public final class SnapshotDownloadParams implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public Progress get_progress() { throw new UnsupportedOperationException("SnapshotDownloadParams.get_progress has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_snapshotdownloadparams_delete(address);
-            address = 0L;
-        }
+
+    public SnapshotDownloadParams(long address) { super(address); }
+
+    static SnapshotDownloadParams wrap(long address) {
+        return address == 0L ? null : new SnapshotDownloadParams(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_snapshotdownloadparams_delete(address); }
 }

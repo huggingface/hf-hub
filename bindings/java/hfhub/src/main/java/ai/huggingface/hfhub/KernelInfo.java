@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbKernelInfo. Do not edit. */
-public final class KernelInfo implements AutoCloseable {
-    private long address;
+public final class KernelInfo extends NativeHandle {
 
-    public KernelInfo(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static KernelInfo wrap(long address) {
-        return address == 0L ? null : new KernelInfo(address);
-    }
 
     public String get_id() {
         return Hfhub_jniNative.nb_kernelinfo_get_id(address);
@@ -61,13 +52,13 @@ public final class KernelInfo implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public long get_supported_driver_families() { throw new UnsupportedOperationException("KernelInfo.get_supported_driver_families has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_kernelinfo_delete(address);
-            address = 0L;
-        }
+
+    public KernelInfo(long address) { super(address); }
+
+    static KernelInfo wrap(long address) {
+        return address == 0L ? null : new KernelInfo(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_kernelinfo_delete(address); }
 }

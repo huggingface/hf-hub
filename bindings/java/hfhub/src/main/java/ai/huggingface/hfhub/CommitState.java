@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbCommitState. Do not edit. */
-public final class CommitState implements AutoCloseable {
-    private long address;
+public final class CommitState extends NativeHandle {
 
-    public CommitState(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static CommitState wrap(long address) {
-        return address == 0L ? null : new CommitState(address);
-    }
 
     public String get_revision() {
         return Hfhub_jniNative.nb_commitstate_get_revision(address);
@@ -44,13 +35,13 @@ public final class CommitState implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public String messageForNextCommit(String commitMessage) { throw new UnsupportedOperationException("CommitState.messageForNextCommit has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_commitstate_delete(address);
-            address = 0L;
-        }
+
+    public CommitState(long address) { super(address); }
+
+    static CommitState wrap(long address) {
+        return address == 0L ? null : new CommitState(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_commitstate_delete(address); }
 }

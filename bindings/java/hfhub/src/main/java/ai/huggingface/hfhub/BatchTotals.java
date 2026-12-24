@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbBatchTotals. Do not edit. */
-public final class BatchTotals implements AutoCloseable {
-    private long address;
+public final class BatchTotals extends NativeHandle {
 
-    public BatchTotals(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static BatchTotals wrap(long address) {
-        return address == 0L ? null : new BatchTotals(address);
-    }
 
     public long get_completed_base() {
         return Hfhub_jniNative.nb_batchtotals_get_completedBase(address);
@@ -31,13 +22,13 @@ public final class BatchTotals implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public long get_active() { throw new UnsupportedOperationException("BatchTotals.get_active has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_batchtotals_delete(address);
-            address = 0L;
-        }
+
+    public BatchTotals(long address) { super(address); }
+
+    static BatchTotals wrap(long address) {
+        return address == 0L ? null : new BatchTotals(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_batchtotals_delete(address); }
 }

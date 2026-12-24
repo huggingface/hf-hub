@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbPaginationState. Do not edit. */
-public final class PaginationState implements AutoCloseable {
-    private long address;
+public final class PaginationState extends NativeHandle {
 
-    public PaginationState(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static PaginationState wrap(long address) {
-        return address == 0L ? null : new PaginationState(address);
-    }
 
     public boolean get_is_first_page() {
         return Hfhub_jniNative.nb_paginationstate_get_isFirstPage(address);
@@ -38,13 +29,13 @@ public final class PaginationState implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public long get_next_url() { throw new UnsupportedOperationException("PaginationState.get_next_url has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_paginationstate_delete(address);
-            address = 0L;
-        }
+
+    public PaginationState(long address) { super(address); }
+
+    static PaginationState wrap(long address) {
+        return address == 0L ? null : new PaginationState(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_paginationstate_delete(address); }
 }

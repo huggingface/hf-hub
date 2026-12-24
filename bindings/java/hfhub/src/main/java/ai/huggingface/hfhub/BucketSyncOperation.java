@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbBucketSyncOperation. Do not edit. */
-public final class BucketSyncOperation implements AutoCloseable {
-    private long address;
+public final class BucketSyncOperation extends NativeHandle {
 
-    public BucketSyncOperation(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static BucketSyncOperation wrap(long address) {
-        return address == 0L ? null : new BucketSyncOperation(address);
-    }
 
     public String get_path() {
         return Hfhub_jniNative.nb_bucketsyncoperation_get_path(address);
@@ -31,13 +22,13 @@ public final class BucketSyncOperation implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public BucketSyncAction get_action() { throw new UnsupportedOperationException("BucketSyncOperation.get_action has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_bucketsyncoperation_delete(address);
-            address = 0L;
-        }
+
+    public BucketSyncOperation(long address) { super(address); }
+
+    static BucketSyncOperation wrap(long address) {
+        return address == 0L ? null : new BucketSyncOperation(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_bucketsyncoperation_delete(address); }
 }

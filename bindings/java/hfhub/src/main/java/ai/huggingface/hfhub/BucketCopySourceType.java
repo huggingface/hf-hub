@@ -2,33 +2,22 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbBucketCopySourceType. Do not edit. */
-public final class BucketCopySourceType implements AutoCloseable {
-    private long address;
+public final class BucketCopySourceType extends NativeHandle {
 
-    public BucketCopySourceType(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
+
+
+    /** Rust API member without a direct C ABI bridge. */
+        public String asStr() { throw new UnsupportedOperationException("BucketCopySourceType.asStr has no direct C ABI bridge"); }
+
+
+
+
+    public BucketCopySourceType(long address) { super(address); }
 
     static BucketCopySourceType wrap(long address) {
         return address == 0L ? null : new BucketCopySourceType(address);
     }
 
-    /** Rust API member without a direct C ABI bridge. */
-        public String asStr() { throw new UnsupportedOperationException("BucketCopySourceType.asStr has no direct C ABI bridge"); }
-
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
-
-    /** Rust trait StreamFactory method (no direct JNI bridge). */
-    public long open() { throw new UnsupportedOperationException("Rust trait StreamFactory.open has no direct JNI bridge"); }
-
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_bucketcopysourcetype_delete(address);
-            address = 0L;
-        }
-    }
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_bucketcopysourcetype_delete(address); }
 }

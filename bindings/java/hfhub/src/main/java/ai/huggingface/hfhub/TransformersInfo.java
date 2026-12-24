@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbTransformersInfo. Do not edit. */
-public final class TransformersInfo implements AutoCloseable {
-    private long address;
+public final class TransformersInfo extends NativeHandle {
 
-    public TransformersInfo(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static TransformersInfo wrap(long address) {
-        return address == 0L ? null : new TransformersInfo(address);
-    }
 
     public String get_auto_model() {
         return Hfhub_jniNative.nb_transformersinfo_get_autoModel(address);
@@ -32,13 +23,13 @@ public final class TransformersInfo implements AutoCloseable {
         return Hfhub_jniNative.nb_transformersinfo_get_processor(address);
     }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_transformersinfo_delete(address);
-            address = 0L;
-        }
+
+    public TransformersInfo(long address) { super(address); }
+
+    static TransformersInfo wrap(long address) {
+        return address == 0L ? null : new TransformersInfo(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_transformersinfo_delete(address); }
 }

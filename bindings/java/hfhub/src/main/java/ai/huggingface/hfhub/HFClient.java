@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbHFClient. Do not edit. */
-public final class HFClient implements AutoCloseable {
-    private long address;
+public final class HFClient extends NativeHandle {
 
-    public HFClient(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static HFClient wrap(long address) {
-        return address == 0L ? null : new HFClient(address);
-    }
 
     public HFClient clone() {
         return HFClient.wrap(Hfhub_jniNative.nb_hfclient_clone(address));
@@ -84,16 +75,16 @@ public final class HFClient implements AutoCloseable {
         return HFRepositoryRepoTypeKernel.wrap(Hfhub_jniNative.nb_hfclient_kernel(address, owner, name));
     }
 
-    public RepoUrl createRepository(String repoid, long repotype, long private_, boolean existok, String spacesdk) {
-        return RepoUrl.wrap(Hfhub_jniNative.nb_hfclient_createRepository(address, repoid, repotype, private_, existok, spacesdk));
+    public RepoUrl createRepository(String repoid, long RepoType, long private_, boolean existok, String spacesdk) {
+        return RepoUrl.wrap(Hfhub_jniNative.nb_hfclient_createRepository(address, repoid, RepoType, private_, existok, spacesdk));
     }
 
-    public void deleteRepository(String repoid, long repotype, boolean missingok) {
-        Hfhub_jniNative.nb_hfclient_deleteRepository(address, repoid, repotype, missingok);
+    public void deleteRepository(String repoid, long RepoType, boolean missingok) {
+        Hfhub_jniNative.nb_hfclient_deleteRepository(address, repoid, RepoType, missingok);
     }
 
-    public RepoUrl moveRepository(String fromid, String toid, long repotype) {
-        return RepoUrl.wrap(Hfhub_jniNative.nb_hfclient_moveRepository(address, fromid, toid, repotype));
+    public RepoUrl moveRepository(String fromid, String toid, long RepoType) {
+        return RepoUrl.wrap(Hfhub_jniNative.nb_hfclient_moveRepository(address, fromid, toid, RepoType));
     }
 
     public User whoami() {
@@ -165,13 +156,13 @@ public final class HFClient implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public long listOrganizationMembers(String organization, long limit) { throw new UnsupportedOperationException("HFClient.listOrganizationMembers has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_hfclient_delete(address);
-            address = 0L;
-        }
+
+    public HFClient(long address) { super(address); }
+
+    static HFClient wrap(long address) {
+        return address == 0L ? null : new HFClient(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_hfclient_delete(address); }
 }

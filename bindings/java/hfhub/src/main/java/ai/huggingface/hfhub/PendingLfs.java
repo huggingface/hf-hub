@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbPendingLfs. Do not edit. */
-public final class PendingLfs implements AutoCloseable {
-    private long address;
+public final class PendingLfs extends NativeHandle {
 
-    public PendingLfs(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static PendingLfs wrap(long address) {
-        return address == 0L ? null : new PendingLfs(address);
-    }
 
     public String get_path_in_repo() {
         return Hfhub_jniNative.nb_pendinglfs_get_pathInRepo(address);
@@ -28,13 +19,13 @@ public final class PendingLfs implements AutoCloseable {
         return Hfhub_jniNative.nb_pendinglfs_get_remoteOid(address);
     }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_pendinglfs_delete(address);
-            address = 0L;
-        }
+
+    public PendingLfs(long address) { super(address); }
+
+    static PendingLfs wrap(long address) {
+        return address == 0L ? null : new PendingLfs(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_pendinglfs_delete(address); }
 }

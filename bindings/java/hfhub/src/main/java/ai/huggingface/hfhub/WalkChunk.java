@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbWalkChunk. Do not edit. */
-public final class WalkChunk implements AutoCloseable {
-    private long address;
+public final class WalkChunk extends NativeHandle {
 
-    public WalkChunk(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static WalkChunk wrap(long address) {
-        return address == 0L ? null : new WalkChunk(address);
-    }
 
     /** Rust API member without a direct C ABI bridge. */
         public long get_operations() { throw new UnsupportedOperationException("WalkChunk.get_operations has no direct C ABI bridge"); }
@@ -22,16 +13,14 @@ public final class WalkChunk implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public ChunkEnd get_end() { throw new UnsupportedOperationException("WalkChunk.get_end has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    /** Rust trait StreamFactory method (no direct JNI bridge). */
-    public long open() { throw new UnsupportedOperationException("Rust trait StreamFactory.open has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_walkchunk_delete(address);
-            address = 0L;
-        }
+
+    public WalkChunk(long address) { super(address); }
+
+    static WalkChunk wrap(long address) {
+        return address == 0L ? null : new WalkChunk(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_walkchunk_delete(address); }
 }

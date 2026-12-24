@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbRepoInfo. Do not edit. */
-public final class RepoInfo implements AutoCloseable {
-    private long address;
+public final class RepoInfo extends NativeHandle {
 
-    public RepoInfo(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static RepoInfo wrap(long address) {
-        return address == 0L ? null : new RepoInfo(address);
-    }
 
     public RepoTypeAny repoType() {
         return RepoTypeAny.wrap(Hfhub_jniNative.nb_repoinfo_repoType(address));
@@ -103,13 +94,13 @@ public final class RepoInfo implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public KernelInfo intoKernel() { throw new UnsupportedOperationException("RepoInfo.intoKernel has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_repoinfo_delete(address);
-            address = 0L;
-        }
+
+    public RepoInfo(long address) { super(address); }
+
+    static RepoInfo wrap(long address) {
+        return address == 0L ? null : new RepoInfo(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_repoinfo_delete(address); }
 }

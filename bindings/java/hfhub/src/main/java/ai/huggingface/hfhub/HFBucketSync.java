@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbHFBucketSync. Do not edit. */
-public final class HFBucketSync implements AutoCloseable {
-    private long address;
+public final class HFBucketSync extends NativeHandle {
 
-    public HFBucketSync(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static HFBucketSync wrap(long address) {
-        return address == 0L ? null : new HFBucketSync(address);
-    }
 
     public static HFBucketSync create(long client, String owner, String name) {
         return HFBucketSync.wrap(Hfhub_jniNative.nb_hfbucketsync_new_(client, owner, name));
@@ -59,13 +50,13 @@ public final class HFBucketSync implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public BucketSyncPlan sync(String localPath, long direction, String prefix, boolean delete, boolean ignoreTimes, boolean ignoreSizes, boolean existing, boolean ignoreExisting, long include, long exclude, boolean verbose, long progress) { throw new UnsupportedOperationException("HFBucketSync.sync has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_hfbucketsync_delete(address);
-            address = 0L;
-        }
+
+    public HFBucketSync(long address) { super(address); }
+
+    static HFBucketSync wrap(long address) {
+        return address == 0L ? null : new HFBucketSync(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_hfbucketsync_delete(address); }
 }

@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbXetTokenResponse. Do not edit. */
-public final class XetTokenResponse implements AutoCloseable {
-    private long address;
+public final class XetTokenResponse extends NativeHandle {
 
-    public XetTokenResponse(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static XetTokenResponse wrap(long address) {
-        return address == 0L ? null : new XetTokenResponse(address);
-    }
 
     public String get_access_token() {
         return Hfhub_jniNative.nb_xettokenresponse_get_accessToken(address);
@@ -28,13 +19,13 @@ public final class XetTokenResponse implements AutoCloseable {
         return Hfhub_jniNative.nb_xettokenresponse_get_casUrl(address);
     }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_xettokenresponse_delete(address);
-            address = 0L;
-        }
+
+    public XetTokenResponse(long address) { super(address); }
+
+    static XetTokenResponse wrap(long address) {
+        return address == 0L ? null : new XetTokenResponse(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_xettokenresponse_delete(address); }
 }

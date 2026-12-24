@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbHFClientBuilder. Do not edit. */
-public final class HFClientBuilder implements AutoCloseable {
-    private long address;
+public final class HFClientBuilder extends NativeHandle {
 
-    public HFClientBuilder(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static HFClientBuilder wrap(long address) {
-        return address == 0L ? null : new HFClientBuilder(address);
-    }
 
     public static HFClientBuilder createDefault() {
         return HFClientBuilder.wrap(Hfhub_jniNative.nb_hfclientbuilder_default());
@@ -110,10 +101,12 @@ public final class HFClientBuilder implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public HFClientSync buildSync() { throw new UnsupportedOperationException("HFClientBuilder.buildSync has no direct C ABI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_hfclientbuilder_delete(address);
-            address = 0L;
-        }
+
+    public HFClientBuilder(long address) { super(address); }
+
+    static HFClientBuilder wrap(long address) {
+        return address == 0L ? null : new HFClientBuilder(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_hfclientbuilder_delete(address); }
 }

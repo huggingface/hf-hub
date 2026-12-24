@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbAddSource. Do not edit. */
-public final class AddSource implements AutoCloseable {
-    private long address;
+public final class AddSource extends NativeHandle {
 
-    public AddSource(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static AddSource wrap(long address) {
-        return address == 0L ? null : new AddSource(address);
-    }
 
     public static AddSource stream(long source) {
         return AddSource.wrap(Hfhub_jniNative.nb_addsource_stream(source));
@@ -26,13 +17,13 @@ public final class AddSource implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public static AddSource bytes(long bytes) { throw new UnsupportedOperationException("AddSource.bytes has no direct C ABI bridge"); }
 
-    /** Rust trait StreamFactory method (no direct JNI bridge). */
-    public long open() { throw new UnsupportedOperationException("Rust trait StreamFactory.open has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_addsource_delete(address);
-            address = 0L;
-        }
+
+    public AddSource(long address) { super(address); }
+
+    static AddSource wrap(long address) {
+        return address == 0L ? null : new AddSource(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_addsource_delete(address); }
 }

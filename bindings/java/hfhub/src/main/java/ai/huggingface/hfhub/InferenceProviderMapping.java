@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbInferenceProviderMapping. Do not edit. */
-public final class InferenceProviderMapping implements AutoCloseable {
-    private long address;
+public final class InferenceProviderMapping extends NativeHandle {
 
-    public InferenceProviderMapping(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static InferenceProviderMapping wrap(long address) {
-        return address == 0L ? null : new InferenceProviderMapping(address);
-    }
 
     public String get_provider() {
         return Hfhub_jniNative.nb_inferenceprovidermapping_get_provider(address);
@@ -44,13 +35,13 @@ public final class InferenceProviderMapping implements AutoCloseable {
         return Hfhub_jniNative.nb_inferenceprovidermapping_get_type(address);
     }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_inferenceprovidermapping_delete(address);
-            address = 0L;
-        }
+
+    public InferenceProviderMapping(long address) { super(address); }
+
+    static InferenceProviderMapping wrap(long address) {
+        return address == 0L ? null : new InferenceProviderMapping(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_inferenceprovidermapping_delete(address); }
 }

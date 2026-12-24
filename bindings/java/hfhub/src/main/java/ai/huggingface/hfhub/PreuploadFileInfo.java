@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbPreuploadFileInfo. Do not edit. */
-public final class PreuploadFileInfo implements AutoCloseable {
-    private long address;
+public final class PreuploadFileInfo extends NativeHandle {
 
-    public PreuploadFileInfo(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static PreuploadFileInfo wrap(long address) {
-        return address == 0L ? null : new PreuploadFileInfo(address);
-    }
 
     public String get_path() {
         return Hfhub_jniNative.nb_preuploadfileinfo_get_path(address);
@@ -32,13 +23,13 @@ public final class PreuploadFileInfo implements AutoCloseable {
         return Hfhub_jniNative.nb_preuploadfileinfo_get_shouldIgnore(address);
     }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_preuploadfileinfo_delete(address);
-            address = 0L;
-        }
+
+    public PreuploadFileInfo(long address) { super(address); }
+
+    static PreuploadFileInfo wrap(long address) {
+        return address == 0L ? null : new PreuploadFileInfo(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_preuploadfileinfo_delete(address); }
 }

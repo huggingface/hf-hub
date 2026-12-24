@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbSpaceVariable. Do not edit. */
-public final class SpaceVariable implements AutoCloseable {
-    private long address;
+public final class SpaceVariable extends NativeHandle {
 
-    public SpaceVariable(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static SpaceVariable wrap(long address) {
-        return address == 0L ? null : new SpaceVariable(address);
-    }
 
     public String get_key() {
         return Hfhub_jniNative.nb_spacevariable_get_key(address);
@@ -32,13 +23,13 @@ public final class SpaceVariable implements AutoCloseable {
         return Hfhub_jniNative.nb_spacevariable_get_updatedAt(address);
     }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_spacevariable_delete(address);
-            address = 0L;
-        }
+
+    public SpaceVariable(long address) { super(address); }
+
+    static SpaceVariable wrap(long address) {
+        return address == 0L ? null : new SpaceVariable(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_spacevariable_delete(address); }
 }

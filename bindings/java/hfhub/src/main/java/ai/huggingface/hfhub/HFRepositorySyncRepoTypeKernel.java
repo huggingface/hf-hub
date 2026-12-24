@@ -2,26 +2,18 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbHFRepositorySyncRepoTypeKernel. Do not edit. */
-public final class HFRepositorySyncRepoTypeKernel implements AutoCloseable {
-    private long address;
+public final class HFRepositorySyncRepoTypeKernel extends HFRepositorySync<RepoTypeKernel> {
 
-    public HFRepositorySyncRepoTypeKernel(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static HFRepositorySyncRepoTypeKernel wrap(long address) {
-        return address == 0L ? null : new HFRepositorySyncRepoTypeKernel(address);
-    }
 
+    @Override
     public HFRepositorySyncRepoTypeKernel clone() {
         return HFRepositorySyncRepoTypeKernel.wrap(Hfhub_jniNative.nb_hfrepositorysyncrepotypekernel_clone(address));
     }
 
-    public static HFRepositorySyncRepoTypeKernel create(long client, long repotype, String owner, String name) {
-        return HFRepositorySyncRepoTypeKernel.wrap(Hfhub_jniNative.nb_hfrepositorysyncrepotypekernel_new_(client, repotype, owner, name));
+    public static HFRepositorySyncRepoTypeKernel create(long client, long repoType, String owner, String name) {
+        return HFRepositorySyncRepoTypeKernel.wrap(Hfhub_jniNative.nb_hfrepositorysyncrepotypekernel_new_(client, repoType, owner, name));
     }
 
     public String owner() {
@@ -155,7 +147,7 @@ public final class HFRepositorySyncRepoTypeKernel implements AutoCloseable {
         public long get_runtime() { throw new UnsupportedOperationException("HFRepositorySyncRepoTypeKernel.get_runtime has no direct C ABI bridge"); }
 
     /** Rust API member without a direct C ABI bridge. */
-        public long repoType() { throw new UnsupportedOperationException("HFRepositorySyncRepoTypeKernel.repoType has no direct C ABI bridge"); }
+        @Override public RepoTypeKernel repoType() { throw new UnsupportedOperationException("HFRepositorySyncRepoTypeKernel.repoType has no direct C ABI bridge (marker is a Rust unit struct)"); }
 
     /** Rust API member without a direct C ABI bridge. */
         public long listCommits(String revision, long limit) { throw new UnsupportedOperationException("HFRepositorySyncRepoTypeKernel.listCommits has no direct C ABI bridge"); }
@@ -178,10 +170,12 @@ public final class HFRepositorySyncRepoTypeKernel implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public CommitInfo uploadFolder(String folderPath, String pathInRepo, String revision, String commitMessage, String commitDescription, boolean createPr, String parentCommit, long allowPatterns, long ignorePatterns, long deletePatterns, long progress) { throw new UnsupportedOperationException("HFRepositorySyncRepoTypeKernel.uploadFolder has no direct C ABI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_hfrepositorysyncrepotypekernel_delete(address);
-            address = 0L;
-        }
+
+    public HFRepositorySyncRepoTypeKernel(long address) { super(address); }
+
+    static HFRepositorySyncRepoTypeKernel wrap(long address) {
+        return address == 0L ? null : new HFRepositorySyncRepoTypeKernel(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_hfrepositorysyncrepotypekernel_delete(address); }
 }

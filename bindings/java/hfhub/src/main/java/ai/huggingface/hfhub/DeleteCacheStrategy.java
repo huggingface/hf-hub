@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbDeleteCacheStrategy. Do not edit. */
-public final class DeleteCacheStrategy implements AutoCloseable {
-    private long address;
+public final class DeleteCacheStrategy extends NativeHandle {
 
-    public DeleteCacheStrategy(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static DeleteCacheStrategy wrap(long address) {
-        return address == 0L ? null : new DeleteCacheStrategy(address);
-    }
 
     public long get_expected_freed_size() {
         return Hfhub_jniNative.nb_deletecachestrategy_get_expectedFreedSize(address);
@@ -42,13 +33,13 @@ public final class DeleteCacheStrategy implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public String get_cache_dir() { throw new UnsupportedOperationException("DeleteCacheStrategy.get_cache_dir has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_deletecachestrategy_delete(address);
-            address = 0L;
-        }
+
+    public DeleteCacheStrategy(long address) { super(address); }
+
+    static DeleteCacheStrategy wrap(long address) {
+        return address == 0L ? null : new DeleteCacheStrategy(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_deletecachestrategy_delete(address); }
 }

@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbCommitInfo. Do not edit. */
-public final class CommitInfo implements AutoCloseable {
-    private long address;
+public final class CommitInfo extends NativeHandle {
 
-    public CommitInfo(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static CommitInfo wrap(long address) {
-        return address == 0L ? null : new CommitInfo(address);
-    }
 
     public String get_commit_url() {
         return Hfhub_jniNative.nb_commitinfo_get_commitUrl(address);
@@ -40,13 +31,13 @@ public final class CommitInfo implements AutoCloseable {
         return Hfhub_jniNative.nb_commitinfo_get_prNum(address);
     }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_commitinfo_delete(address);
-            address = 0L;
-        }
+
+    public CommitInfo(long address) { super(address); }
+
+    static CommitInfo wrap(long address) {
+        return address == 0L ? null : new CommitInfo(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_commitinfo_delete(address); }
 }

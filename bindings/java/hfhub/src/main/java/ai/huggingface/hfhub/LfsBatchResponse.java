@@ -2,31 +2,22 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbLfsBatchResponse. Do not edit. */
-public final class LfsBatchResponse implements AutoCloseable {
-    private long address;
+public final class LfsBatchResponse extends NativeHandle {
 
-    public LfsBatchResponse(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static LfsBatchResponse wrap(long address) {
-        return address == 0L ? null : new LfsBatchResponse(address);
-    }
 
     public String get_transfer() {
         return Hfhub_jniNative.nb_lfsbatchresponse_get_transfer(address);
     }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_lfsbatchresponse_delete(address);
-            address = 0L;
-        }
+
+    public LfsBatchResponse(long address) { super(address); }
+
+    static LfsBatchResponse wrap(long address) {
+        return address == 0L ? null : new LfsBatchResponse(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_lfsbatchresponse_delete(address); }
 }

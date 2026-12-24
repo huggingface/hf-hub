@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbModelCardData. Do not edit. */
-public final class ModelCardData implements AutoCloseable {
-    private long address;
+public final class ModelCardData extends NativeHandle {
 
-    public ModelCardData(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static ModelCardData wrap(long address) {
-        return address == 0L ? null : new ModelCardData(address);
-    }
 
     public String get_library_name() {
         return Hfhub_jniNative.nb_modelcarddata_get_libraryName(address);
@@ -54,13 +45,13 @@ public final class ModelCardData implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public long get_extra() { throw new UnsupportedOperationException("ModelCardData.get_extra has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_modelcarddata_delete(address);
-            address = 0L;
-        }
+
+    public ModelCardData(long address) { super(address); }
+
+    static ModelCardData wrap(long address) {
+        return address == 0L ? null : new ModelCardData(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_modelcarddata_delete(address); }
 }

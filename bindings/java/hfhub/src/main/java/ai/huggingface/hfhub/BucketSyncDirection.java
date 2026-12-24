@@ -2,30 +2,19 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbBucketSyncDirection. Do not edit. */
-public final class BucketSyncDirection implements AutoCloseable {
-    private long address;
+public final class BucketSyncDirection extends NativeHandle {
 
-    public BucketSyncDirection(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
+
+
+
+
+
+    public BucketSyncDirection(long address) { super(address); }
 
     static BucketSyncDirection wrap(long address) {
         return address == 0L ? null : new BucketSyncDirection(address);
     }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
-
-    /** Rust trait StreamFactory method (no direct JNI bridge). */
-    public long open() { throw new UnsupportedOperationException("Rust trait StreamFactory.open has no direct JNI bridge"); }
-
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_bucketsyncdirection_delete(address);
-            address = 0L;
-        }
-    }
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_bucketsyncdirection_delete(address); }
 }

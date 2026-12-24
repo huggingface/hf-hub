@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbGitRefInfo. Do not edit. */
-public final class GitRefInfo implements AutoCloseable {
-    private long address;
+public final class GitRefInfo extends NativeHandle {
 
-    public GitRefInfo(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static GitRefInfo wrap(long address) {
-        return address == 0L ? null : new GitRefInfo(address);
-    }
 
     public String get_name() {
         return Hfhub_jniNative.nb_gitrefinfo_get_name(address);
@@ -28,13 +19,13 @@ public final class GitRefInfo implements AutoCloseable {
         return Hfhub_jniNative.nb_gitrefinfo_get_targetCommit(address);
     }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_gitrefinfo_delete(address);
-            address = 0L;
-        }
+
+    public GitRefInfo(long address) { super(address); }
+
+    static GitRefInfo wrap(long address) {
+        return address == 0L ? null : new GitRefInfo(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_gitrefinfo_delete(address); }
 }

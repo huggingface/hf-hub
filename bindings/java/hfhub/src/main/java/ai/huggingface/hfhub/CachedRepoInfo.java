@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbCachedRepoInfo. Do not edit. */
-public final class CachedRepoInfo implements AutoCloseable {
-    private long address;
+public final class CachedRepoInfo extends NativeHandle {
 
-    public CachedRepoInfo(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static CachedRepoInfo wrap(long address) {
-        return address == 0L ? null : new CachedRepoInfo(address);
-    }
 
     public String get_repo_id() {
         return Hfhub_jniNative.nb_cachedrepoinfo_get_repoId(address);
@@ -43,13 +34,13 @@ public final class CachedRepoInfo implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public long get_last_modified() { throw new UnsupportedOperationException("CachedRepoInfo.get_last_modified has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_cachedrepoinfo_delete(address);
-            address = 0L;
-        }
+
+    public CachedRepoInfo(long address) { super(address); }
+
+    static CachedRepoInfo wrap(long address) {
+        return address == 0L ? null : new CachedRepoInfo(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_cachedrepoinfo_delete(address); }
 }

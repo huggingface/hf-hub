@@ -33,11 +33,42 @@ coordinates (two jars, mirroring the packaged structure):
 import ai.huggingface.hfhub.HFClientSync;
 
 try (HFClientSync client = HFClientSync.create()) {
-    var repo = client.model("Qwen", "Qwen3-0.8B");   // HFRepositorySyncRepoTypeModel handle
+    var repo = client.model("Qwen", "Qwen3-0.8B");   // HFRepositorySync<RepoTypeModel>
     var ds   = client.dataset("acme", "my-dataset");
     var info = client.scanCache();                  // HFCacheInfo
 }
 ```
+
+### Class hierarchy (mirrors the Rust types)
+
+All generated handle classes (PascalCase, in `ai.huggingface.hfhub`) share one
+abstract base — previously the generator emitted 145 flat `final` classes with
+duplicated `address`/`close` boilerplate and no visible relationship:
+
+```
+NativeHandle (abstract, AutoCloseable)          ← owns the native pointer, close() → nb_*_delete
+├── HFClient, HFClientSync, HFClientBuilder, HFClientInner, HFBucket(Sync), ...
+├── HFRepository<T extends RepoType>            ← Rust `HFRepository<T: RepoType>`
+│   └── HFRepositoryRepoType{Any,Dataset,Kernel,Model,Space}
+└── HFRepositorySync<T extends RepoType>         ← Rust `HFRepositorySync<T: RepoType>` (Cloneable)
+    └── HFRepositorySyncRepoType{Any,Dataset,Kernel,Model,Space}
+```
+
+Traits are PascalCase interfaces implemented only by their genuine Rust
+implementors (`ProgressHandler extends EmitEvent` mirrors Rust's blanket
+`impl<T: ProgressHandler> EmitEvent for T`; the generator's blanket
+`emit()`/`open()` stubs on unrelated classes were removed):
+
+- `RepoType` (`singular()`/`plural()`/`urlPrefix()`) — sealed-trait markers
+  `RepoTypeModel`, `RepoTypeDataset`, `RepoTypeSpace`, `RepoTypeKernel`,
+  `RepoTypeAny`
+- `ProgressHandler` (`onProgress`) — implemented by `BatchProgress`
+- `EmitEvent` (`emit`) — super-interface of `ProgressHandler`
+- `StreamFactory` (`open`) — implemented by `StreamSource`
+
+Upcasts therefore type-check as in Rust, e.g.
+`HFRepositorySync<RepoTypeModel> r = client.model("Qwen", "Qwen3-0.8B");` and
+`r.repoType().singular()` returns `"model"`.
 
 The library is loaded from, in order: `-Dnativebridge.hub.library.path`,
 `-Dnativebridge.library.path`, the `/libhfhub_jni.so` classpath resource

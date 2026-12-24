@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbOrganization. Do not edit. */
-public final class Organization implements AutoCloseable {
-    private long address;
+public final class Organization extends NativeHandle {
 
-    public Organization(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static Organization wrap(long address) {
-        return address == 0L ? null : new Organization(address);
-    }
 
     public String get_name() {
         return Hfhub_jniNative.nb_organization_get_name(address);
@@ -72,13 +63,13 @@ public final class Organization implements AutoCloseable {
         return Hfhub_jniNative.nb_organization_get_plan(address);
     }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_organization_delete(address);
-            address = 0L;
-        }
+
+    public Organization(long address) { super(address); }
+
+    static Organization wrap(long address) {
+        return address == 0L ? null : new Organization(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_organization_delete(address); }
 }

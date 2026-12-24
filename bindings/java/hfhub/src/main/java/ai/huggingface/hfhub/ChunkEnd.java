@@ -2,30 +2,19 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbChunkEnd. Do not edit. */
-public final class ChunkEnd implements AutoCloseable {
-    private long address;
+public final class ChunkEnd extends NativeHandle {
 
-    public ChunkEnd(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
+
+
+
+
+
+    public ChunkEnd(long address) { super(address); }
 
     static ChunkEnd wrap(long address) {
         return address == 0L ? null : new ChunkEnd(address);
     }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
-
-    /** Rust trait StreamFactory method (no direct JNI bridge). */
-    public long open() { throw new UnsupportedOperationException("Rust trait StreamFactory.open has no direct JNI bridge"); }
-
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_chunkend_delete(address);
-            address = 0L;
-        }
-    }
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_chunkend_delete(address); }
 }

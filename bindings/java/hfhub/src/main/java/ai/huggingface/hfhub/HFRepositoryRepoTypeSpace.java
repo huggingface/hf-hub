@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbHFRepositoryRepoTypeSpace. Do not edit. */
-public final class HFRepositoryRepoTypeSpace implements AutoCloseable {
-    private long address;
+public final class HFRepositoryRepoTypeSpace extends HFRepository<RepoTypeSpace> {
 
-    public HFRepositoryRepoTypeSpace(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static HFRepositoryRepoTypeSpace wrap(long address) {
-        return address == 0L ? null : new HFRepositoryRepoTypeSpace(address);
-    }
 
     public String get_owner() {
         return Hfhub_jniNative.nb_hfrepositoryrepotypespace_get_owner(address);
@@ -24,8 +15,8 @@ public final class HFRepositoryRepoTypeSpace implements AutoCloseable {
         return Hfhub_jniNative.nb_hfrepositoryrepotypespace_get_name(address);
     }
 
-    public static HFRepositoryRepoTypeSpace create(long client, long repotype, String owner, String name) {
-        return HFRepositoryRepoTypeSpace.wrap(Hfhub_jniNative.nb_hfrepositoryrepotypespace_new_(client, repotype, owner, name));
+    public static HFRepositoryRepoTypeSpace create(long client, long repoType, String owner, String name) {
+        return HFRepositoryRepoTypeSpace.wrap(Hfhub_jniNative.nb_hfrepositoryrepotypespace_new_(client, repoType, owner, name));
     }
 
     public String owner() {
@@ -162,7 +153,7 @@ public final class HFRepositoryRepoTypeSpace implements AutoCloseable {
         public HFClient client() { throw new UnsupportedOperationException("HFRepositoryRepoTypeSpace.client has no direct C ABI bridge"); }
 
     /** Rust API member without a direct C ABI bridge. */
-        public long repoType() { throw new UnsupportedOperationException("HFRepositoryRepoTypeSpace.repoType has no direct C ABI bridge"); }
+        @Override public RepoTypeSpace repoType() { throw new UnsupportedOperationException("HFRepositoryRepoTypeSpace.repoType has no direct C ABI bridge (marker is a Rust unit struct)"); }
 
     /** Rust API member without a direct C ABI bridge. */
         public long fetchRepoInfo(String revision, long expand) { throw new UnsupportedOperationException("HFRepositoryRepoTypeSpace.fetchRepoInfo has no direct C ABI bridge"); }
@@ -320,10 +311,12 @@ public final class HFRepositoryRepoTypeSpace implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public long newDownloadStreamGroupBuilder() { throw new UnsupportedOperationException("HFRepositoryRepoTypeSpace.newDownloadStreamGroupBuilder has no direct C ABI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_hfrepositoryrepotypespace_delete(address);
-            address = 0L;
-        }
+
+    public HFRepositoryRepoTypeSpace(long address) { super(address); }
+
+    static HFRepositoryRepoTypeSpace wrap(long address) {
+        return address == 0L ? null : new HFRepositoryRepoTypeSpace(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_hfrepositoryrepotypespace_delete(address); }
 }

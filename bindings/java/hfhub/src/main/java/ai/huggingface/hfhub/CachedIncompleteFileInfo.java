@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbCachedIncompleteFileInfo. Do not edit. */
-public final class CachedIncompleteFileInfo implements AutoCloseable {
-    private long address;
+public final class CachedIncompleteFileInfo extends NativeHandle {
 
-    public CachedIncompleteFileInfo(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static CachedIncompleteFileInfo wrap(long address) {
-        return address == 0L ? null : new CachedIncompleteFileInfo(address);
-    }
 
     public long get_size_on_disk() {
         return Hfhub_jniNative.nb_cachedincompletefileinfo_get_sizeOnDisk(address);
@@ -23,13 +14,13 @@ public final class CachedIncompleteFileInfo implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public String get_file_path() { throw new UnsupportedOperationException("CachedIncompleteFileInfo.get_file_path has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_cachedincompletefileinfo_delete(address);
-            address = 0L;
-        }
+
+    public CachedIncompleteFileInfo(long address) { super(address); }
+
+    static CachedIncompleteFileInfo wrap(long address) {
+        return address == 0L ? null : new CachedIncompleteFileInfo(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_cachedincompletefileinfo_delete(address); }
 }

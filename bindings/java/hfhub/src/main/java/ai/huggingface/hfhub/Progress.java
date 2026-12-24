@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbProgress. Do not edit. */
-public final class Progress implements AutoCloseable {
-    private long address;
+public final class Progress extends NativeHandle {
 
-    public Progress(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static Progress wrap(long address) {
-        return address == 0L ? null : new Progress(address);
-    }
 
     public Progress clone() {
         return Progress.wrap(Hfhub_jniNative.nb_progress_clone(address));
@@ -23,13 +14,13 @@ public final class Progress implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public static Progress create(long handler) { throw new UnsupportedOperationException("Progress.create has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_progress_delete(address);
-            address = 0L;
-        }
+
+    public Progress(long address) { super(address); }
+
+    static Progress wrap(long address) {
+        return address == 0L ? null : new Progress(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_progress_delete(address); }
 }

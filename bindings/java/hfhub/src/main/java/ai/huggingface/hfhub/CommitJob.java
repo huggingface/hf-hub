@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbCommitJob. Do not edit. */
-public final class CommitJob implements AutoCloseable {
-    private long address;
+public final class CommitJob extends NativeHandle {
 
-    public CommitJob(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static CommitJob wrap(long address) {
-        return address == 0L ? null : new CommitJob(address);
-    }
 
     public long get_content_bytes() {
         return Hfhub_jniNative.nb_commitjob_get_contentBytes(address);
@@ -36,13 +27,13 @@ public final class CommitJob implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public void finish(long pendingDeletes) { throw new UnsupportedOperationException("CommitJob.finish has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_commitjob_delete(address);
-            address = 0L;
-        }
+
+    public CommitJob(long address) { super(address); }
+
+    static CommitJob wrap(long address) {
+        return address == 0L ? null : new CommitJob(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_commitjob_delete(address); }
 }

@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbBatchSnapshot. Do not edit. */
-public final class BatchSnapshot implements AutoCloseable {
-    private long address;
+public final class BatchSnapshot extends NativeHandle {
 
-    public BatchSnapshot(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static BatchSnapshot wrap(long address) {
-        return address == 0L ? null : new BatchSnapshot(address);
-    }
 
     public long get_bytes_completed() {
         return Hfhub_jniNative.nb_batchsnapshot_get_bytesCompleted(address);
@@ -36,13 +27,13 @@ public final class BatchSnapshot implements AutoCloseable {
         return Hfhub_jniNative.nb_batchsnapshot_get_transferBytesPerSec(address);
     }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_batchsnapshot_delete(address);
-            address = 0L;
-        }
+
+    public BatchSnapshot(long address) { super(address); }
+
+    static BatchSnapshot wrap(long address) {
+        return address == 0L ? null : new BatchSnapshot(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_batchsnapshot_delete(address); }
 }

@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbSpaceHotReloading. Do not edit. */
-public final class SpaceHotReloading implements AutoCloseable {
-    private long address;
+public final class SpaceHotReloading extends NativeHandle {
 
-    public SpaceHotReloading(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static SpaceHotReloading wrap(long address) {
-        return address == 0L ? null : new SpaceHotReloading(address);
-    }
 
     public String get_status() {
         return Hfhub_jniNative.nb_spacehotreloading_get_status(address);
@@ -23,13 +14,13 @@ public final class SpaceHotReloading implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public long get_replica_statuses() { throw new UnsupportedOperationException("SpaceHotReloading.get_replica_statuses has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_spacehotreloading_delete(address);
-            address = 0L;
-        }
+
+    public SpaceHotReloading(long address) { super(address); }
+
+    static SpaceHotReloading wrap(long address) {
+        return address == 0L ? null : new SpaceHotReloading(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_spacehotreloading_delete(address); }
 }

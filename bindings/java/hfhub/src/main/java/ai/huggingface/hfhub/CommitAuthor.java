@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbCommitAuthor. Do not edit. */
-public final class CommitAuthor implements AutoCloseable {
-    private long address;
+public final class CommitAuthor extends NativeHandle {
 
-    public CommitAuthor(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static CommitAuthor wrap(long address) {
-        return address == 0L ? null : new CommitAuthor(address);
-    }
 
     public String get_user() {
         return Hfhub_jniNative.nb_commitauthor_get_user(address);
@@ -28,13 +19,13 @@ public final class CommitAuthor implements AutoCloseable {
         return Hfhub_jniNative.nb_commitauthor_get_email(address);
     }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_commitauthor_delete(address);
-            address = 0L;
-        }
+
+    public CommitAuthor(long address) { super(address); }
+
+    static CommitAuthor wrap(long address) {
+        return address == 0L ? null : new CommitAuthor(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_commitauthor_delete(address); }
 }

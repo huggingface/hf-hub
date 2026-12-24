@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbBlobLfsInfo. Do not edit. */
-public final class BlobLfsInfo implements AutoCloseable {
-    private long address;
+public final class BlobLfsInfo extends NativeHandle {
 
-    public BlobLfsInfo(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static BlobLfsInfo wrap(long address) {
-        return address == 0L ? null : new BlobLfsInfo(address);
-    }
 
     public long get_size() {
         return Hfhub_jniNative.nb_bloblfsinfo_get_size(address);
@@ -28,13 +19,13 @@ public final class BlobLfsInfo implements AutoCloseable {
         return Hfhub_jniNative.nb_bloblfsinfo_get_pointerSize(address);
     }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_bloblfsinfo_delete(address);
-            address = 0L;
-        }
+
+    public BlobLfsInfo(long address) { super(address); }
+
+    static BlobLfsInfo wrap(long address) {
+        return address == 0L ? null : new BlobLfsInfo(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_bloblfsinfo_delete(address); }
 }

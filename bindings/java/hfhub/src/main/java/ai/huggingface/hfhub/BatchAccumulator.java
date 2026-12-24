@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbBatchAccumulator. Do not edit. */
-public final class BatchAccumulator implements AutoCloseable {
-    private long address;
+public final class BatchAccumulator extends NativeHandle {
 
-    public BatchAccumulator(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static BatchAccumulator wrap(long address) {
-        return address == 0L ? null : new BatchAccumulator(address);
-    }
 
     public long get_regular_bytes() {
         return Hfhub_jniNative.nb_batchaccumulator_get_regularBytes(address);
@@ -38,13 +29,13 @@ public final class BatchAccumulator implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public BatchAccumulator take() { throw new UnsupportedOperationException("BatchAccumulator.take has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_batchaccumulator_delete(address);
-            address = 0L;
-        }
+
+    public BatchAccumulator(long address) { super(address); }
+
+    static BatchAccumulator wrap(long address) {
+        return address == 0L ? null : new BatchAccumulator(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_batchaccumulator_delete(address); }
 }

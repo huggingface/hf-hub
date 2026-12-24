@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbBucketUpload. Do not edit. */
-public final class BucketUpload implements AutoCloseable {
-    private long address;
+public final class BucketUpload extends NativeHandle {
 
-    public BucketUpload(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static BucketUpload wrap(long address) {
-        return address == 0L ? null : new BucketUpload(address);
-    }
 
     public String get_remote() {
         return Hfhub_jniNative.nb_bucketupload_get_remote(address);
@@ -26,13 +17,13 @@ public final class BucketUpload implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public static BucketUpload create(String local, long remote) { throw new UnsupportedOperationException("BucketUpload.create has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_bucketupload_delete(address);
-            address = 0L;
-        }
+
+    public BucketUpload(long address) { super(address); }
+
+    static BucketUpload wrap(long address) {
+        return address == 0L ? null : new BucketUpload(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_bucketupload_delete(address); }
 }

@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbEvalResultDataset. Do not edit. */
-public final class EvalResultDataset implements AutoCloseable {
-    private long address;
+public final class EvalResultDataset extends NativeHandle {
 
-    public EvalResultDataset(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static EvalResultDataset wrap(long address) {
-        return address == 0L ? null : new EvalResultDataset(address);
-    }
 
     public String get_id() {
         return Hfhub_jniNative.nb_evalresultdataset_get_id(address);
@@ -28,13 +19,13 @@ public final class EvalResultDataset implements AutoCloseable {
         return Hfhub_jniNative.nb_evalresultdataset_get_revision(address);
     }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_evalresultdataset_delete(address);
-            address = 0L;
-        }
+
+    public EvalResultDataset(long address) { super(address); }
+
+    static EvalResultDataset wrap(long address) {
+        return address == 0L ? null : new EvalResultDataset(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_evalresultdataset_delete(address); }
 }

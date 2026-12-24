@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbRepoTypeAny. Do not edit. */
-public final class RepoTypeAny implements AutoCloseable, repotype {
-    private long address;
+public final class RepoTypeAny extends NativeHandle implements RepoType {
 
-    public RepoTypeAny(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static RepoTypeAny wrap(long address) {
-        return address == 0L ? null : new RepoTypeAny(address);
-    }
 
     public String singular() {
         return Hfhub_jniNative.nb_repotypeany_singular(address);
@@ -32,13 +23,13 @@ public final class RepoTypeAny implements AutoCloseable, repotype {
         return RepoTypeAny.wrap(Hfhub_jniNative.nb_repotypeany_fromStr(s));
     }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_repotypeany_delete(address);
-            address = 0L;
-        }
+
+    public RepoTypeAny(long address) { super(address); }
+
+    static RepoTypeAny wrap(long address) {
+        return address == 0L ? null : new RepoTypeAny(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_repotypeany_delete(address); }
 }

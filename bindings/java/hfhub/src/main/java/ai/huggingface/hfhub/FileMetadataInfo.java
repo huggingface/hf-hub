@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbFileMetadataInfo. Do not edit. */
-public final class FileMetadataInfo implements AutoCloseable {
-    private long address;
+public final class FileMetadataInfo extends NativeHandle {
 
-    public FileMetadataInfo(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static FileMetadataInfo wrap(long address) {
-        return address == 0L ? null : new FileMetadataInfo(address);
-    }
 
     public String get_filename() {
         return Hfhub_jniNative.nb_filemetadatainfo_get_filename(address);
@@ -40,13 +31,13 @@ public final class FileMetadataInfo implements AutoCloseable {
         return Hfhub_jniNative.nb_filemetadatainfo_get_location(address);
     }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_filemetadatainfo_delete(address);
-            address = 0L;
-        }
+
+    public FileMetadataInfo(long address) { super(address); }
+
+    static FileMetadataInfo wrap(long address) {
+        return address == 0L ? null : new FileMetadataInfo(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_filemetadatainfo_delete(address); }
 }

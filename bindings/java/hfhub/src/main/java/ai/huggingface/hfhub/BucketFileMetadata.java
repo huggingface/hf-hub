@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbBucketFileMetadata. Do not edit. */
-public final class BucketFileMetadata implements AutoCloseable {
-    private long address;
+public final class BucketFileMetadata extends NativeHandle {
 
-    public BucketFileMetadata(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static BucketFileMetadata wrap(long address) {
-        return address == 0L ? null : new BucketFileMetadata(address);
-    }
 
     public long get_size() {
         return Hfhub_jniNative.nb_bucketfilemetadata_get_size(address);
@@ -24,13 +15,13 @@ public final class BucketFileMetadata implements AutoCloseable {
         return Hfhub_jniNative.nb_bucketfilemetadata_get_xetHash(address);
     }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_bucketfilemetadata_delete(address);
-            address = 0L;
-        }
+
+    public BucketFileMetadata(long address) { super(address); }
+
+    static BucketFileMetadata wrap(long address) {
+        return address == 0L ? null : new BucketFileMetadata(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_bucketfilemetadata_delete(address); }
 }

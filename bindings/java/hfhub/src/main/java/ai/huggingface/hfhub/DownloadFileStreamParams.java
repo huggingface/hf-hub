@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbDownloadFileStreamParams. Do not edit. */
-public final class DownloadFileStreamParams implements AutoCloseable {
-    private long address;
+public final class DownloadFileStreamParams extends NativeHandle {
 
-    public DownloadFileStreamParams(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static DownloadFileStreamParams wrap(long address) {
-        return address == 0L ? null : new DownloadFileStreamParams(address);
-    }
 
     public String get_filename() {
         return Hfhub_jniNative.nb_downloadfilestreamparams_get_filename(address);
@@ -30,13 +21,13 @@ public final class DownloadFileStreamParams implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public Progress get_progress() { throw new UnsupportedOperationException("DownloadFileStreamParams.get_progress has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_downloadfilestreamparams_delete(address);
-            address = 0L;
-        }
+
+    public DownloadFileStreamParams(long address) { super(address); }
+
+    static DownloadFileStreamParams wrap(long address) {
+        return address == 0L ? null : new DownloadFileStreamParams(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_downloadfilestreamparams_delete(address); }
 }

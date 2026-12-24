@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbXetConnectionInfo. Do not edit. */
-public final class XetConnectionInfo implements AutoCloseable {
-    private long address;
+public final class XetConnectionInfo extends NativeHandle {
 
-    public XetConnectionInfo(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static XetConnectionInfo wrap(long address) {
-        return address == 0L ? null : new XetConnectionInfo(address);
-    }
 
     public String get_endpoint() {
         return Hfhub_jniNative.nb_xetconnectioninfo_get_endpoint(address);
@@ -28,13 +19,13 @@ public final class XetConnectionInfo implements AutoCloseable {
         return Hfhub_jniNative.nb_xetconnectioninfo_get_expirationUnixEpoch(address);
     }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_xetconnectioninfo_delete(address);
-            address = 0L;
-        }
+
+    public XetConnectionInfo(long address) { super(address); }
+
+    static XetConnectionInfo wrap(long address) {
+        return address == 0L ? null : new XetConnectionInfo(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_xetconnectioninfo_delete(address); }
 }

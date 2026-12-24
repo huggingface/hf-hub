@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbStreamSource. Do not edit. */
-public final class StreamSource implements AutoCloseable {
-    private long address;
+public final class StreamSource extends NativeHandle implements StreamFactory {
 
-    public StreamSource(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static StreamSource wrap(long address) {
-        return address == 0L ? null : new StreamSource(address);
-    }
 
     public long get_size() {
         return Hfhub_jniNative.nb_streamsource_get_size(address);
@@ -31,15 +22,15 @@ public final class StreamSource implements AutoCloseable {
         public static StreamSource create(long factory, long size) { throw new UnsupportedOperationException("StreamSource.create has no direct C ABI bridge"); }
 
     /** Rust API member without a direct C ABI bridge. */
-        public long open() { throw new UnsupportedOperationException("StreamSource.open has no direct C ABI bridge"); }
+    @Override public long open() { throw new UnsupportedOperationException("StreamSource.open has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_streamsource_delete(address);
-            address = 0L;
-        }
+
+    public StreamSource(long address) { super(address); }
+
+    static StreamSource wrap(long address) {
+        return address == 0L ? null : new StreamSource(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_streamsource_delete(address); }
 }

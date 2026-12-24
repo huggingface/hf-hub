@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbPreparedAdd. Do not edit. */
-public final class PreparedAdd implements AutoCloseable {
-    private long address;
+public final class PreparedAdd extends NativeHandle {
 
-    public PreparedAdd(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static PreparedAdd wrap(long address) {
-        return address == 0L ? null : new PreparedAdd(address);
-    }
 
     public String get_path_in_repo() {
         return Hfhub_jniNative.nb_preparedadd_get_pathInRepo(address);
@@ -35,13 +26,13 @@ public final class PreparedAdd implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public AddSource get_source() { throw new UnsupportedOperationException("PreparedAdd.get_source has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_preparedadd_delete(address);
-            address = 0L;
-        }
+
+    public PreparedAdd(long address) { super(address); }
+
+    static PreparedAdd wrap(long address) {
+        return address == 0L ? null : new PreparedAdd(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_preparedadd_delete(address); }
 }

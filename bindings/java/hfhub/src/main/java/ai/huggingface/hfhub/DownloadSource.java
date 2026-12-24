@@ -2,30 +2,19 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbDownloadSource. Do not edit. */
-public final class DownloadSource implements AutoCloseable {
-    private long address;
+public final class DownloadSource extends NativeHandle {
 
-    public DownloadSource(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
+
+
+
+
+
+    public DownloadSource(long address) { super(address); }
 
     static DownloadSource wrap(long address) {
         return address == 0L ? null : new DownloadSource(address);
     }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
-
-    /** Rust trait StreamFactory method (no direct JNI bridge). */
-    public long open() { throw new UnsupportedOperationException("Rust trait StreamFactory.open has no direct JNI bridge"); }
-
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_downloadsource_delete(address);
-            address = 0L;
-        }
-    }
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_downloadsource_delete(address); }
 }

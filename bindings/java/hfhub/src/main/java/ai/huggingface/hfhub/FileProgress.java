@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbFileProgress. Do not edit. */
-public final class FileProgress implements AutoCloseable {
-    private long address;
+public final class FileProgress extends NativeHandle {
 
-    public FileProgress(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static FileProgress wrap(long address) {
-        return address == 0L ? null : new FileProgress(address);
-    }
 
     public String get_filename() {
         return Hfhub_jniNative.nb_fileprogress_get_filename(address);
@@ -31,13 +22,13 @@ public final class FileProgress implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public FileStatus get_status() { throw new UnsupportedOperationException("FileProgress.get_status has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_fileprogress_delete(address);
-            address = 0L;
-        }
+
+    public FileProgress(long address) { super(address); }
+
+    static FileProgress wrap(long address) {
+        return address == 0L ? null : new FileProgress(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_fileprogress_delete(address); }
 }

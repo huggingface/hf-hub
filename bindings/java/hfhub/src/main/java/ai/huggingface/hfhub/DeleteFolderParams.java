@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbDeleteFolderParams. Do not edit. */
-public final class DeleteFolderParams implements AutoCloseable {
-    private long address;
+public final class DeleteFolderParams extends NativeHandle {
 
-    public DeleteFolderParams(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static DeleteFolderParams wrap(long address) {
-        return address == 0L ? null : new DeleteFolderParams(address);
-    }
 
     public String get_path_in_repo() {
         return Hfhub_jniNative.nb_deletefolderparams_get_pathInRepo(address);
@@ -32,13 +23,13 @@ public final class DeleteFolderParams implements AutoCloseable {
         return Hfhub_jniNative.nb_deletefolderparams_get_createPr(address);
     }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_deletefolderparams_delete(address);
-            address = 0L;
-        }
+
+    public DeleteFolderParams(long address) { super(address); }
+
+    static DeleteFolderParams wrap(long address) {
+        return address == 0L ? null : new DeleteFolderParams(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_deletefolderparams_delete(address); }
 }

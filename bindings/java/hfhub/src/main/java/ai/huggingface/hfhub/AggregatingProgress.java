@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbAggregatingProgress. Do not edit. */
-public final class AggregatingProgress implements AutoCloseable {
-    private long address;
+public final class AggregatingProgress extends NativeHandle {
 
-    public AggregatingProgress(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static AggregatingProgress wrap(long address) {
-        return address == 0L ? null : new AggregatingProgress(address);
-    }
 
     /** Rust API member without a direct C ABI bridge. */
         public Progress get_inner() { throw new UnsupportedOperationException("AggregatingProgress.get_inner has no direct C ABI bridge"); }
@@ -46,16 +37,14 @@ public final class AggregatingProgress implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public UploadEvent totalsEvent(long batches, long files) { throw new UnsupportedOperationException("AggregatingProgress.totalsEvent has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    /** Rust trait StreamFactory method (no direct JNI bridge). */
-    public long open() { throw new UnsupportedOperationException("Rust trait StreamFactory.open has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_aggregatingprogress_delete(address);
-            address = 0L;
-        }
+
+    public AggregatingProgress(long address) { super(address); }
+
+    static AggregatingProgress wrap(long address) {
+        return address == 0L ? null : new AggregatingProgress(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_aggregatingprogress_delete(address); }
 }

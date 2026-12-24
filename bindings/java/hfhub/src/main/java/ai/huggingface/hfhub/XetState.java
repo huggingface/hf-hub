@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbXetState. Do not edit. */
-public final class XetState implements AutoCloseable {
-    private long address;
+public final class XetState extends NativeHandle {
 
-    public XetState(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static XetState wrap(long address) {
-        return address == 0L ? null : new XetState(address);
-    }
 
     public long get_generation() {
         return Hfhub_jniNative.nb_xetstate_get_generation(address);
@@ -23,13 +14,13 @@ public final class XetState implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public long get_session() { throw new UnsupportedOperationException("XetState.get_session has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_xetstate_delete(address);
-            address = 0L;
-        }
+
+    public XetState(long address) { super(address); }
+
+    static XetState wrap(long address) {
+        return address == 0L ? null : new XetState(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_xetstate_delete(address); }
 }

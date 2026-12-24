@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbEvalResultSource. Do not edit. */
-public final class EvalResultSource implements AutoCloseable {
-    private long address;
+public final class EvalResultSource extends NativeHandle {
 
-    public EvalResultSource(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static EvalResultSource wrap(long address) {
-        return address == 0L ? null : new EvalResultSource(address);
-    }
 
     public String get_url() {
         return Hfhub_jniNative.nb_evalresultsource_get_url(address);
@@ -32,13 +23,13 @@ public final class EvalResultSource implements AutoCloseable {
         return Hfhub_jniNative.nb_evalresultsource_get_org(address);
     }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_evalresultsource_delete(address);
-            address = 0L;
-        }
+
+    public EvalResultSource(long address) { super(address); }
+
+    static EvalResultSource wrap(long address) {
+        return address == 0L ? null : new EvalResultSource(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_evalresultsource_delete(address); }
 }

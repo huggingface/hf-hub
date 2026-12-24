@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbHFError. Do not edit. */
-public final class HFError implements AutoCloseable {
-    private long address;
+public final class HFError extends NativeHandle {
 
-    public HFError(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static HFError wrap(long address) {
-        return address == 0L ? null : new HFError(address);
-    }
 
     public static HFError malformedResponse(String what) {
         return HFError.wrap(Hfhub_jniNative.nb_hferror_malformedResponse(what));
@@ -31,13 +22,13 @@ public final class HFError implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public static HFError xet(long operation, long source) { throw new UnsupportedOperationException("HFError.xet has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_hferror_delete(address);
-            address = 0L;
-        }
+
+    public HFError(long address) { super(address); }
+
+    static HFError wrap(long address) {
+        return address == 0L ? null : new HFError(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_hferror_delete(address); }
 }

@@ -2,31 +2,22 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbPointerResult. Do not edit. */
-public final class PointerResult implements AutoCloseable {
-    private long address;
+public final class PointerResult extends NativeHandle {
 
-    public PointerResult(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static PointerResult wrap(long address) {
-        return address == 0L ? null : new PointerResult(address);
-    }
 
     public boolean get_references_blob() {
         return Hfhub_jniNative.nb_pointerresult_get_referencesBlob(address);
     }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_pointerresult_delete(address);
-            address = 0L;
-        }
+
+    public PointerResult(long address) { super(address); }
+
+    static PointerResult wrap(long address) {
+        return address == 0L ? null : new PointerResult(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_pointerresult_delete(address); }
 }

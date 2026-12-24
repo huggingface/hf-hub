@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbModelInfo. Do not edit. */
-public final class ModelInfo implements AutoCloseable {
-    private long address;
+public final class ModelInfo extends NativeHandle {
 
-    public ModelInfo(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static ModelInfo wrap(long address) {
-        return address == 0L ? null : new ModelInfo(address);
-    }
 
     public String get_id() {
         return Hfhub_jniNative.nb_modelinfo_get_id(address);
@@ -139,13 +130,13 @@ public final class ModelInfo implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public long get_widget_data() { throw new UnsupportedOperationException("ModelInfo.get_widget_data has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_modelinfo_delete(address);
-            address = 0L;
-        }
+
+    public ModelInfo(long address) { super(address); }
+
+    static ModelInfo wrap(long address) {
+        return address == 0L ? null : new ModelInfo(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_modelinfo_delete(address); }
 }

@@ -2,31 +2,22 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbRepoUrl. Do not edit. */
-public final class RepoUrl implements AutoCloseable {
-    private long address;
+public final class RepoUrl extends NativeHandle {
 
-    public RepoUrl(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static RepoUrl wrap(long address) {
-        return address == 0L ? null : new RepoUrl(address);
-    }
 
     public String get_url() {
         return Hfhub_jniNative.nb_repourl_get_url(address);
     }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_repourl_delete(address);
-            address = 0L;
-        }
+
+    public RepoUrl(long address) { super(address); }
+
+    static RepoUrl wrap(long address) {
+        return address == 0L ? null : new RepoUrl(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_repourl_delete(address); }
 }

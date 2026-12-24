@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbHFClientInner. Do not edit. */
-public final class HFClientInner implements AutoCloseable {
-    private long address;
+public final class HFClientInner extends NativeHandle {
 
-    public HFClientInner(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static HFClientInner wrap(long address) {
-        return address == 0L ? null : new HFClientInner(address);
-    }
 
     public String get_endpoint() {
         return Hfhub_jniNative.nb_hfclientinner_get_endpoint(address);
@@ -43,13 +34,13 @@ public final class HFClientInner implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public long get_xet_state() { throw new UnsupportedOperationException("HFClientInner.get_xet_state has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_hfclientinner_delete(address);
-            address = 0L;
-        }
+
+    public HFClientInner(long address) { super(address); }
+
+    static HFClientInner wrap(long address) {
+        return address == 0L ? null : new HFClientInner(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_hfclientinner_delete(address); }
 }

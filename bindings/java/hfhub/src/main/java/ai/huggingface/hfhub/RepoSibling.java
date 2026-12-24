@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbRepoSibling. Do not edit. */
-public final class RepoSibling implements AutoCloseable {
-    private long address;
+public final class RepoSibling extends NativeHandle {
 
-    public RepoSibling(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static RepoSibling wrap(long address) {
-        return address == 0L ? null : new RepoSibling(address);
-    }
 
     public String get_rfilename() {
         return Hfhub_jniNative.nb_reposibling_get_rfilename(address);
@@ -27,13 +18,13 @@ public final class RepoSibling implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public BlobLfsInfo get_lfs() { throw new UnsupportedOperationException("RepoSibling.get_lfs has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_reposibling_delete(address);
-            address = 0L;
-        }
+
+    public RepoSibling(long address) { super(address); }
+
+    static RepoSibling wrap(long address) {
+        return address == 0L ? null : new RepoSibling(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_reposibling_delete(address); }
 }

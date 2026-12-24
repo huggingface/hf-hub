@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbRetryConfig. Do not edit. */
-public final class RetryConfig implements AutoCloseable {
-    private long address;
+public final class RetryConfig extends NativeHandle {
 
-    public RetryConfig(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static RetryConfig wrap(long address) {
-        return address == 0L ? null : new RetryConfig(address);
-    }
 
     public static RetryConfig createDefault() {
         return RetryConfig.wrap(Hfhub_jniNative.nb_retryconfig_default());
@@ -30,13 +21,13 @@ public final class RetryConfig implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public long get_max_delay() { throw new UnsupportedOperationException("RetryConfig.get_max_delay has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_retryconfig_delete(address);
-            address = 0L;
-        }
+
+    public RetryConfig(long address) { super(address); }
+
+    static RetryConfig wrap(long address) {
+        return address == 0L ? null : new RetryConfig(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_retryconfig_delete(address); }
 }

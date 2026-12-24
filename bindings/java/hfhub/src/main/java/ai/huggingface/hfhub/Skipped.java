@@ -2,30 +2,19 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbSkipped. Do not edit. */
-public final class Skipped implements AutoCloseable {
-    private long address;
+public final class Skipped extends NativeHandle {
 
-    public Skipped(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
+
+
+
+
+
+    public Skipped(long address) { super(address); }
 
     static Skipped wrap(long address) {
         return address == 0L ? null : new Skipped(address);
     }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
-
-    /** Rust trait StreamFactory method (no direct JNI bridge). */
-    public long open() { throw new UnsupportedOperationException("Rust trait StreamFactory.open has no direct JNI bridge"); }
-
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_skipped_delete(address);
-            address = 0L;
-        }
-    }
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_skipped_delete(address); }
 }

@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbHttpErrorContext. Do not edit. */
-public final class HttpErrorContext implements AutoCloseable {
-    private long address;
+public final class HttpErrorContext extends NativeHandle {
 
-    public HttpErrorContext(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static HttpErrorContext wrap(long address) {
-        return address == 0L ? null : new HttpErrorContext(address);
-    }
 
     public String get_url() {
         return Hfhub_jniNative.nb_httperrorcontext_get_url(address);
@@ -42,13 +33,13 @@ public final class HttpErrorContext implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public static HttpErrorContext fromResponse(long response) { throw new UnsupportedOperationException("HttpErrorContext.fromResponse has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_httperrorcontext_delete(address);
-            address = 0L;
-        }
+
+    public HttpErrorContext(long address) { super(address); }
+
+    static HttpErrorContext wrap(long address) {
+        return address == 0L ? null : new HttpErrorContext(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_httperrorcontext_delete(address); }
 }

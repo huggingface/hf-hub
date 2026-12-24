@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbUploadFileParams. Do not edit. */
-public final class UploadFileParams implements AutoCloseable {
-    private long address;
+public final class UploadFileParams extends NativeHandle {
 
-    public UploadFileParams(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static UploadFileParams wrap(long address) {
-        return address == 0L ? null : new UploadFileParams(address);
-    }
 
     public String get_path_in_repo() {
         return Hfhub_jniNative.nb_uploadfileparams_get_pathInRepo(address);
@@ -46,13 +37,13 @@ public final class UploadFileParams implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public Progress get_progress() { throw new UnsupportedOperationException("UploadFileParams.get_progress has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_uploadfileparams_delete(address);
-            address = 0L;
-        }
+
+    public UploadFileParams(long address) { super(address); }
+
+    static UploadFileParams wrap(long address) {
+        return address == 0L ? null : new UploadFileParams(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_uploadfileparams_delete(address); }
 }

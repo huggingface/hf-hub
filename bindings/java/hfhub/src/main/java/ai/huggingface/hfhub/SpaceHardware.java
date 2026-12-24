@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbSpaceHardware. Do not edit. */
-public final class SpaceHardware implements AutoCloseable {
-    private long address;
+public final class SpaceHardware extends NativeHandle {
 
-    public SpaceHardware(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static SpaceHardware wrap(long address) {
-        return address == 0L ? null : new SpaceHardware(address);
-    }
 
     public String get_current() {
         return Hfhub_jniNative.nb_spacehardware_get_current(address);
@@ -24,13 +15,13 @@ public final class SpaceHardware implements AutoCloseable {
         return Hfhub_jniNative.nb_spacehardware_get_requested(address);
     }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_spacehardware_delete(address);
-            address = 0L;
-        }
+
+    public SpaceHardware(long address) { super(address); }
+
+    static SpaceHardware wrap(long address) {
+        return address == 0L ? null : new SpaceHardware(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_spacehardware_delete(address); }
 }

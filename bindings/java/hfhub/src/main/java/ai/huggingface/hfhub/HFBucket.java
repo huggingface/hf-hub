@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbHFBucket. Do not edit. */
-public final class HFBucket implements AutoCloseable {
-    private long address;
+public final class HFBucket extends NativeHandle {
 
-    public HFBucket(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static HFBucket wrap(long address) {
-        return address == 0L ? null : new HFBucket(address);
-    }
 
     public String get_owner() {
         return Hfhub_jniNative.nb_hfbucket_get_owner(address);
@@ -124,13 +115,13 @@ public final class HFBucket implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public long newDownloadStreamGroupBuilder() { throw new UnsupportedOperationException("HFBucket.newDownloadStreamGroupBuilder has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_hfbucket_delete(address);
-            address = 0L;
-        }
+
+    public HFBucket(long address) { super(address); }
+
+    static HFBucket wrap(long address) {
+        return address == 0L ? null : new HFBucket(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_hfbucket_delete(address); }
 }

@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbBucketCopyFile. Do not edit. */
-public final class BucketCopyFile implements AutoCloseable {
-    private long address;
+public final class BucketCopyFile extends NativeHandle {
 
-    public BucketCopyFile(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static BucketCopyFile wrap(long address) {
-        return address == 0L ? null : new BucketCopyFile(address);
-    }
 
     public String get_path() {
         return Hfhub_jniNative.nb_bucketcopyfile_get_path(address);
@@ -43,13 +34,13 @@ public final class BucketCopyFile implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public BucketCopySourceType get_source_repo_type() { throw new UnsupportedOperationException("BucketCopyFile.get_source_repo_type has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_bucketcopyfile_delete(address);
-            address = 0L;
-        }
+
+    public BucketCopyFile(long address) { super(address); }
+
+    static BucketCopyFile wrap(long address) {
+        return address == 0L ? null : new BucketCopyFile(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_bucketcopyfile_delete(address); }
 }

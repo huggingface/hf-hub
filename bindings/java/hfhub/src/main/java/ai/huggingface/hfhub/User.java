@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbUser. Do not edit. */
-public final class User implements AutoCloseable {
-    private long address;
+public final class User extends NativeHandle {
 
-    public User(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static User wrap(long address) {
-        return address == 0L ? null : new User(address);
-    }
 
     public String get_username() {
         return Hfhub_jniNative.nb_user_get_username(address);
@@ -99,13 +90,13 @@ public final class User implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public long get_orgs() { throw new UnsupportedOperationException("User.get_orgs has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_user_delete(address);
-            address = 0L;
-        }
+
+    public User(long address) { super(address); }
+
+    static User wrap(long address) {
+        return address == 0L ? null : new User(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_user_delete(address); }
 }

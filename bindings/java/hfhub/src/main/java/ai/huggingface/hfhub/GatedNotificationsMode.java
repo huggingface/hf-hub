@@ -2,34 +2,23 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbGatedNotificationsMode. Do not edit. */
-public final class GatedNotificationsMode implements AutoCloseable {
-    private long address;
+public final class GatedNotificationsMode extends NativeHandle {
 
-    public GatedNotificationsMode(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static GatedNotificationsMode wrap(long address) {
-        return address == 0L ? null : new GatedNotificationsMode(address);
-    }
 
     public static GatedNotificationsMode fromStr(String s) {
         return GatedNotificationsMode.wrap(Hfhub_jniNative.nb_gatednotificationsmode_fromStr(s));
     }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    /** Rust trait StreamFactory method (no direct JNI bridge). */
-    public long open() { throw new UnsupportedOperationException("Rust trait StreamFactory.open has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_gatednotificationsmode_delete(address);
-            address = 0L;
-        }
+
+    public GatedNotificationsMode(long address) { super(address); }
+
+    static GatedNotificationsMode wrap(long address) {
+        return address == 0L ? null : new GatedNotificationsMode(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_gatednotificationsmode_delete(address); }
 }

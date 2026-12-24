@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbAdaptiveCommitSize. Do not edit. */
-public final class AdaptiveCommitSize implements AutoCloseable {
-    private long address;
+public final class AdaptiveCommitSize extends NativeHandle {
 
-    public AdaptiveCommitSize(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static AdaptiveCommitSize wrap(long address) {
-        return address == 0L ? null : new AdaptiveCommitSize(address);
-    }
 
     /** Rust API member without a direct C ABI bridge. */
         public long get_index() { throw new UnsupportedOperationException("AdaptiveCommitSize.get_index has no direct C ABI bridge"); }
@@ -31,16 +22,14 @@ public final class AdaptiveCommitSize implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public void recordFailure() { throw new UnsupportedOperationException("AdaptiveCommitSize.recordFailure has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    /** Rust trait StreamFactory method (no direct JNI bridge). */
-    public long open() { throw new UnsupportedOperationException("Rust trait StreamFactory.open has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_adaptivecommitsize_delete(address);
-            address = 0L;
-        }
+
+    public AdaptiveCommitSize(long address) { super(address); }
+
+    static AdaptiveCommitSize wrap(long address) {
+        return address == 0L ? null : new AdaptiveCommitSize(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_adaptivecommitsize_delete(address); }
 }

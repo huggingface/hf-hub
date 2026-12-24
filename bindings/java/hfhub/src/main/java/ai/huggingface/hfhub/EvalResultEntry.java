@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbEvalResultEntry. Do not edit. */
-public final class EvalResultEntry implements AutoCloseable {
-    private long address;
+public final class EvalResultEntry extends NativeHandle {
 
-    public EvalResultEntry(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static EvalResultEntry wrap(long address) {
-        return address == 0L ? null : new EvalResultEntry(address);
-    }
 
     public String get_verify_token() {
         return Hfhub_jniNative.nb_evalresultentry_get_verifyToken(address);
@@ -37,13 +28,13 @@ public final class EvalResultEntry implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public EvalResultSource get_source() { throw new UnsupportedOperationException("EvalResultEntry.get_source has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_evalresultentry_delete(address);
-            address = 0L;
-        }
+
+    public EvalResultEntry(long address) { super(address); }
+
+    static EvalResultEntry wrap(long address) {
+        return address == 0L ? null : new EvalResultEntry(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_evalresultentry_delete(address); }
 }

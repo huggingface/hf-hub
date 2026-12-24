@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbBlobInfo. Do not edit. */
-public final class BlobInfo implements AutoCloseable {
-    private long address;
+public final class BlobInfo extends NativeHandle {
 
-    public BlobInfo(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static BlobInfo wrap(long address) {
-        return address == 0L ? null : new BlobInfo(address);
-    }
 
     public long get_size() {
         return Hfhub_jniNative.nb_blobinfo_get_size(address);
@@ -29,13 +20,13 @@ public final class BlobInfo implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public long get_modified() { throw new UnsupportedOperationException("BlobInfo.get_modified has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_blobinfo_delete(address);
-            address = 0L;
-        }
+
+    public BlobInfo(long address) { super(address); }
+
+    static BlobInfo wrap(long address) {
+        return address == 0L ? null : new BlobInfo(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_blobinfo_delete(address); }
 }

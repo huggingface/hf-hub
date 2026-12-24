@@ -2,19 +2,10 @@
 package ai.huggingface.hfhub;
 
 /** Generated Java binding for native class NbSpaceCardData. Do not edit. */
-public final class SpaceCardData implements AutoCloseable {
-    private long address;
+public final class SpaceCardData extends NativeHandle {
 
-    public SpaceCardData(long address) {
-        if (address == 0L) throw new NullPointerException("address");
-        this.address = address;
-    }
 
-    public long address() { return address; }
 
-    static SpaceCardData wrap(long address) {
-        return address == 0L ? null : new SpaceCardData(address);
-    }
 
     public String get_title() {
         return Hfhub_jniNative.nb_spacecarddata_get_title(address);
@@ -60,13 +51,13 @@ public final class SpaceCardData implements AutoCloseable {
     /** Rust API member without a direct C ABI bridge. */
         public long get_extra() { throw new UnsupportedOperationException("SpaceCardData.get_extra has no direct C ABI bridge"); }
 
-    /** Rust trait EmitEvent method (no direct JNI bridge). */
-    public void emit(long event) { throw new UnsupportedOperationException("Rust trait EmitEvent.emit has no direct JNI bridge"); }
 
-    @Override public void close() {
-        if (address != 0L) {
-            Hfhub_jniNative.nb_spacecarddata_delete(address);
-            address = 0L;
-        }
+
+    public SpaceCardData(long address) { super(address); }
+
+    static SpaceCardData wrap(long address) {
+        return address == 0L ? null : new SpaceCardData(address);
     }
+
+    @Override protected void deleteNative(long address) { Hfhub_jniNative.nb_spacecarddata_delete(address); }
 }
