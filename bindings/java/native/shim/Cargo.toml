@@ -15,7 +15,6 @@ strip = true
 # (see ../../../../hf-hub/Cargo.toml): SafeTensorsInfo is a serde DTO for the Hub
 # API JSON {"parameters":{dtype:count},"total":N}. The Java safetensors *file-format*
 # audit (SafetensorsFormat050) pins the official safetensors 0.5.0 specification.
-[dependencies.hf_hub]
-path = "../../../../hf-hub"
-features = ["blocking"]
+[dependencies]
+hf-hub = { path = "../../../../hf-hub", package = "hf-hub", features = ["blocking"] }
 [workspace]

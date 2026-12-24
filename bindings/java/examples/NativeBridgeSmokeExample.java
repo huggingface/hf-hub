@@ -1,4 +1,4 @@
-import io.nativebridge.hfhub.HFClientSync;
+import ai.huggingface.hfhub.HFClientSync;
 
 /**
  * Native (transpiled Rust hf-hub 1.1.0 via nativebridge) smoke test:

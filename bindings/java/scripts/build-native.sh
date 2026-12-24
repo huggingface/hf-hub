@@ -21,5 +21,5 @@ g++ -O2 -fPIC -shared -std=c++17 \
   "$STATIC_LIB" -lpthread -ldl -o "$OUT"
 echo "== [3/3] verify =="
 ls -lh "$OUT"
-nm -D "$OUT" | grep -E " T Java_io_nativebridge" | head -5
+nm -D "$OUT" | grep -E " T Java_ai_huggingface_hfhub" | head -5
 echo "native build OK -> $OUT"

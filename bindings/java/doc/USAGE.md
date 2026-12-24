@@ -19,7 +19,7 @@ coordinates (two jars, mirroring the packaged structure):
 
 | Artifact | Contents |
 |---|---|
-| `org.bytedeco:hfhub` (glue) | `io.nativebridge.hfhub.*` (~140 generated JNI classes: `HFClientSync`, `HFRepositorySync*`, cache/bucket/Xet/upload types, `Hfhub_jniNative`), `org.bytedeco.pytorch.llm.hub.*` (`HfHub`, `HfCache`, `HfToken`, `HfTransfer`, `SafetensorsFormat050`) |
+| `org.bytedeco:hfhub` (glue) | `ai.huggingface.hfhub.*` (~140 generated JNI classes: `HFClientSync`, `HFRepositorySync*`, cache/bucket/Xet/upload types, `Hfhub_jniNative`), `org.bytedeco.pytorch.llm.hub.*` (`HfHub`, `HfCache`, `HfToken`, `HfTransfer`, `SafetensorsFormat050`) |
 | `org.bytedeco:hfhub-native` (native) | `libhfhub_jni.so` at jar root (extracted to a temp file by `Hfhub_jniNative.load()`), packaged additionally with the `linux-x86_64` classifier |
 
 `native/` holds the sources the `.so` was built from: `native/shim/src/lib.rs`
@@ -30,7 +30,7 @@ coordinates (two jars, mirroring the packaged structure):
 ## Native (transpiled Rust) usage
 
 ```java
-import io.nativebridge.hfhub.HFClientSync;
+import ai.huggingface.hfhub.HFClientSync;
 
 try (HFClientSync client = HFClientSync.create()) {
     var repo = client.model("Qwen", "Qwen3-0.8B");   // HFRepositorySyncRepoTypeModel handle
