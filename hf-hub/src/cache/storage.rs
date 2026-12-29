@@ -110,12 +110,26 @@ pub(crate) async fn create_pointer_symlink(
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn create_pointer_without_symlink(
     blob: &Path,
     pointer: &Path,
     new_blob: bool,
 ) -> crate::error::HFResult<PointerResult> {
+    // A repo blob may itself be a relative symlink into the shared store.
+    // Hard-linking that symlink into a different directory would change its target.
+    if blob.symlink_metadata()?.is_file() {
+        match std::fs::hard_link(blob, pointer) {
+            Ok(()) => return Ok(PointerResult { references_blob: true }),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+            Err(_) => {},
+        }
+    }
+    move_or_copy_blob(blob, pointer, new_blob)
+}
+
+#[cfg(any(windows, test))]
+fn move_or_copy_blob(blob: &Path, pointer: &Path, new_blob: bool) -> HFResult<PointerResult> {
     if new_blob {
         std::fs::rename(blob, pointer)?;
     } else {
@@ -213,7 +227,7 @@ fn is_ignored_file(name: &std::ffi::OsStr) -> bool {
 /// Like Python, `blob_path` is the pointer's first symlink hop (normally the repo's
 /// `blobs/<etag>`), not the fully resolved path: with the shared-blob store, that hop is
 /// itself a symlink into `<cache>/blobs/`, and deletion must unlink it rather than the
-/// shared payload. A pointer that is not a symlink (a copy on Windows) is its own blob.
+/// shared payload. Windows hard links are matched to repo blobs after scanning the snapshots.
 fn resolve_blob_info(file_path: &Path) -> Result<BlobInfo, CacheScanWarning> {
     let unresolvable = |e: std::io::Error| CacheScanWarning::UnresolvablePointer {
         path: file_path.to_path_buf(),
@@ -246,6 +260,41 @@ fn resolve_blob_info(file_path: &Path) -> Result<BlobInfo, CacheScanWarning> {
         accessed: meta.accessed().unwrap_or(SystemTime::UNIX_EPOCH),
         modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
     })
+}
+
+/// Hard links have no link target to read. Match by file identity once per repo so
+/// size accounting and deletion see the same shared blob paths as for symlinks.
+#[cfg(windows)]
+fn resolve_hard_links(repo_path: &Path, revisions: &mut [CachedRevisionInfo]) {
+    fn linked_file_id(path: &Path) -> Option<(u64, u64)> {
+        let info = winapi_util::file::information(File::open(path).ok()?).ok()?;
+        (info.number_of_links() > 1 && info.file_index() != 0).then(|| (info.volume_serial_number(), info.file_index()))
+    }
+
+    let Ok(entries) = std::fs::read_dir(repo_path.join("blobs")) else {
+        return;
+    };
+    let mut blobs = HashMap::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|ty| ty.is_file())
+            && path.extension().is_none_or(|ext| ext != "incomplete")
+            && let Some(id) = linked_file_id(&path)
+        {
+            blobs.insert(id, path);
+        }
+    }
+    if blobs.is_empty() {
+        return;
+    }
+    for file in revisions.iter_mut().flat_map(|rev| &mut rev.files) {
+        if file.blob_path == file.file_path
+            && let Some(id) = linked_file_id(&file.file_path)
+            && let Some(blob) = blobs.get(&id)
+        {
+            file.blob_path.clone_from(blob);
+        }
+    }
 }
 
 fn scan_snapshot(snap_path: &Path, warnings: &mut Vec<CacheScanWarning>) -> Vec<CachedFileInfo> {
@@ -406,6 +455,8 @@ fn scan_cache_dir_blocking(cache_dir: &Path) -> HFResult<HFCacheInfo> {
             }
         }
 
+        #[cfg(windows)]
+        resolve_hard_links(&repo_path, &mut revisions);
         let mut unique_blobs: HashMap<PathBuf, u64> = HashMap::new();
         for rev in &revisions {
             for f in &rev.files {
@@ -461,9 +512,9 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        acquire_lock, blob_path, create_pointer_symlink, create_pointer_without_symlink, is_commit_hash, lock_path,
-        no_exist_path, parse_repo_folder_name, read_commit_refs, read_ref, ref_path, repo_folder_name, scan_cache_dir,
-        snapshot_path, strip_verbatim_unc_prefix, write_ref,
+        acquire_lock, blob_path, create_pointer_symlink, is_commit_hash, lock_path, move_or_copy_blob, no_exist_path,
+        parse_repo_folder_name, read_commit_refs, read_ref, ref_path, repo_folder_name, scan_cache_dir, snapshot_path,
+        strip_verbatim_unc_prefix, write_ref,
     };
     use crate::cache::CacheScanWarning;
     use crate::error::HFError;
@@ -612,6 +663,40 @@ mod tests {
         assert_eq!(content, "nested content");
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn hard_link_fallback_shares_blobs_until_the_last_snapshot_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path();
+        let repo = "datasets--owner--repo";
+        let blob = blob_path(cache, repo, "abc123");
+        std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        std::fs::write(&blob, b"payload").unwrap();
+        for (revision, new_blob) in [("first", true), ("second", false)] {
+            let pointer = snapshot_path(cache, repo, revision, "nested/data.bin");
+            std::fs::create_dir_all(pointer.parent().unwrap()).unwrap();
+            let result = super::create_pointer_without_symlink(&blob, &pointer, new_blob).unwrap();
+            assert!(result.references_blob);
+            assert!(!pointer.is_symlink());
+        }
+
+        let info = scan_cache_dir(cache).await.unwrap();
+        assert_eq!(info.size_on_disk, 7);
+        assert_eq!(info.repos[0].nb_files, 1);
+        let first = info.delete_revisions(["first"]);
+        assert_eq!(first.expected_freed_size, 0);
+        first.execute().unwrap();
+        assert_eq!(std::fs::read(&blob).unwrap(), b"payload");
+
+        let info = scan_cache_dir(cache).await.unwrap();
+        let remaining = &info.repos[0].revisions[0].files[0];
+        assert_eq!(std::fs::read(&remaining.file_path).unwrap(), b"payload");
+        let last = info.delete_files([remaining]);
+        assert_eq!(last.expected_freed_size, 7);
+        last.execute().unwrap();
+        assert!(!blob.exists());
+    }
+
     #[test]
     fn pointer_fallback_copies_existing_blob() {
         let dir = tempfile::tempdir().unwrap();
@@ -621,7 +706,7 @@ mod tests {
         std::fs::create_dir_all(pointer.parent().unwrap()).unwrap();
         std::fs::write(&blob, b"cached content").unwrap();
 
-        let result = create_pointer_without_symlink(&blob, &pointer, false).unwrap();
+        let result = move_or_copy_blob(&blob, &pointer, false).unwrap();
 
         assert!(!result.references_blob);
         assert_eq!(std::fs::read(&blob).unwrap(), b"cached content");
@@ -642,7 +727,7 @@ mod tests {
         std::fs::create_dir_all(pointer.parent().unwrap()).unwrap();
         std::fs::write(&blob, b"new content").unwrap();
 
-        let result = create_pointer_without_symlink(&blob, &pointer, true).unwrap();
+        let result = move_or_copy_blob(&blob, &pointer, true).unwrap();
 
         assert!(!result.references_blob);
         assert!(!blob.exists());
