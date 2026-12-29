@@ -5,12 +5,13 @@
 //! individual files in each revision.
 //!
 //! On disk, downloads are content-addressed — files in
-//! `<cache>/<repo_folder>/snapshots/<commit>/<filename>` are pointers (symlinks
-//! on Unix, copies on Windows) to immutable blobs in
+//! `<cache>/<repo_folder>/snapshots/<commit>/<filename>` are pointers to immutable blobs in
 //! `<cache>/<repo_folder>/blobs/<etag>`. Multiple revisions of the same repo
 //! often share the same blob, which is why repo-level sizes are deduplicated
 //! while revision-level sizes are not — see [`CachedRepoInfo::size_on_disk`]
 //! and [`CachedRevisionInfo::size_on_disk`].
+//! On Windows, if symlinks are unavailable, the cache tries hard links before
+//! falling back to standalone files. Never modify cached files in place.
 //!
 //! Python `huggingface_hub` may also store Xet payloads once in a cache-wide shared-blob
 //! store (`<cache>/blobs/<hash[:2]>/<hash>`), with each repo's `blobs/<etag>` a symlink into
@@ -45,12 +46,12 @@ pub struct CachedFileInfo {
     /// any subdirectories (e.g., `subdir/model.bin`).
     pub file_name: String,
     /// Absolute path of the pointer file inside the `snapshots/` tree.
-    /// Symlink on Unix, regular file (a copy of the blob) on Windows.
+    /// A symlink or, on Windows, a hard link or standalone file.
     pub file_path: PathBuf,
     /// Absolute path of the blob `file_path` links to, normally the repo's
     /// `blobs/<etag>`. Only the first symlink hop is followed: with the shared-blob
     /// store, `blobs/<etag>` is itself a link into `<cache>/blobs/`. Equal to
-    /// `file_path` when the pointer is a copy rather than a symlink. Multiple
+    /// `file_path` for a standalone file. Multiple
     /// revisions can point at the same blob.
     pub blob_path: PathBuf,
     /// Size of the blob in bytes.
