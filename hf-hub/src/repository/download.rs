@@ -37,7 +37,7 @@ use super::files::{extract_file_size, missing_xet_file_size_error};
 #[cfg(not(target_family = "wasm"))]
 use super::{
     FileMetadataInfo,
-    files::{extract_commit_hash, extract_etag, extract_xet_file_size, extract_xet_hash, matches_any_glob},
+    files::{compile_repo_glob_patterns, extract_commit_hash, extract_etag, extract_xet_file_size, extract_xet_hash},
 };
 use super::{HFRepository, RepoTreeEntry, RepoType};
 #[cfg(not(target_family = "wasm"))]
@@ -958,10 +958,12 @@ impl<T: RepoType> HFRepository<T> {
         }
 
         if let Some(allow) = allow_patterns {
-            filenames.retain(|f| matches_any_glob(allow, f));
+            let allow = compile_repo_glob_patterns(allow)?;
+            filenames.retain(|f| allow.is_match(f));
         }
         if let Some(ignore) = ignore_patterns {
-            filenames.retain(|f| !matches_any_glob(ignore, f));
+            let ignore = compile_repo_glob_patterns(ignore)?;
+            filenames.retain(|f| !ignore.is_match(f));
         }
 
         Ok(filenames)
@@ -971,6 +973,12 @@ impl<T: RepoType> HFRepository<T> {
     async fn snapshot_download_impl(&self, params: SnapshotDownloadParams) -> HFResult<PathBuf> {
         if params.local_dir.is_none() && !self.hf_client.cache_enabled() {
             return Err(HFError::CacheNotEnabled);
+        }
+        if let Some(patterns) = params.allow_patterns.as_ref() {
+            compile_repo_glob_patterns(patterns)?;
+        }
+        if let Some(patterns) = params.ignore_patterns.as_ref() {
+            compile_repo_glob_patterns(patterns)?;
         }
         let revision = params.revision.as_deref().unwrap_or(constants::DEFAULT_REVISION);
         let max_workers = params.max_workers.unwrap_or(8);
@@ -1864,6 +1872,89 @@ mod tests {
             "{result:?}"
         );
         assert!(!sandbox.path().join("escape.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn snapshot_download_rejects_invalid_allow_pattern() {
+        // No routes: a request would get a 404, so InvalidParameter proves nothing was fetched.
+        let (client, server) = mock_hub(&[]).await;
+        let sandbox = tempfile::tempdir().unwrap();
+        let local_dir = sandbox.path().join("local_dir");
+        let result = client
+            .model("owner", "repo")
+            .snapshot_download()
+            .revision(TEST_COMMIT)
+            .local_dir(local_dir.clone())
+            .allow_patterns(vec!["[".to_string()])
+            .send()
+            .await;
+        server.abort();
+
+        assert!(
+            matches!(&result, Err(HFError::InvalidParameter(msg)) if msg.contains("\"[\"")),
+            "invalid allow_patterns should fail instead of matching nothing: {result:?}"
+        );
+        assert!(!local_dir.join("config.json").exists());
+    }
+
+    #[tokio::test]
+    async fn snapshot_download_rejects_invalid_ignore_pattern() {
+        // No routes: a request would get a 404, so InvalidParameter proves nothing was fetched.
+        let (client, server) = mock_hub(&[]).await;
+        let sandbox = tempfile::tempdir().unwrap();
+        let local_dir = sandbox.path().join("local_dir");
+        let result = client
+            .model("owner", "repo")
+            .snapshot_download()
+            .revision(TEST_COMMIT)
+            .local_dir(local_dir.clone())
+            .ignore_patterns(vec!["[".to_string()])
+            .send()
+            .await;
+        server.abort();
+
+        assert!(
+            matches!(&result, Err(HFError::InvalidParameter(msg)) if msg.contains("\"[\"")),
+            "invalid ignore_patterns should fail instead of being skipped: {result:?}"
+        );
+        assert!(!local_dir.join("config.json").exists());
+    }
+
+    #[tokio::test]
+    async fn snapshot_download_trailing_slash_allow_pattern_matches_directory() {
+        let (listing_request, listing_response) = snapshot_listing_route(&["onnx/model.bin", "config.json"]);
+        let onnx_head = format!("HEAD /owner/repo/resolve/{TEST_COMMIT}/onnx/model.bin HTTP/1.1");
+        let onnx_get = format!("GET /owner/repo/resolve/{TEST_COMMIT}/onnx/model.bin HTTP/1.1");
+        let onnx_response = format!(
+            "HTTP/1.1 200 OK\r\nETag: \"etag-onnx\"\r\nX-Repo-Commit: {TEST_COMMIT}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n"
+        );
+        let onnx_get_response = format!("{onnx_response}{{}}");
+        let (hub, server) = mock_hub(&[
+            (&listing_request, &listing_response),
+            (&onnx_head, &onnx_response),
+            (&onnx_get, &onnx_get_response),
+        ])
+        .await;
+        let sandbox = tempfile::tempdir().unwrap();
+        let local_dir = sandbox.path().join("local_dir");
+        let client = HFClientBuilder::new()
+            .endpoint(hub.endpoint())
+            .retry_max_attempts(0)
+            .build()
+            .unwrap();
+        let result = client
+            .model("owner", "repo")
+            .snapshot_download()
+            .revision(TEST_COMMIT)
+            .local_dir(local_dir.clone())
+            .allow_patterns(vec!["onnx/".to_string()])
+            .send()
+            .await;
+        server.abort();
+
+        assert!(result.is_ok(), "unexpected result: {result:?}");
+        assert_eq!(std::fs::read(local_dir.join("onnx/model.bin")).unwrap(), b"{}");
+        assert!(!local_dir.join("config.json").exists());
     }
 
     #[tokio::test]
@@ -2928,9 +3019,12 @@ impl<T: RepoType> HFRepository<T> {
     /// written directly under that directory.
     ///
     /// `allow_patterns` and `ignore_patterns` use [`globset`](https://docs.rs/globset) syntax
-    /// (`*`, `?`, `**`, character classes, etc.). Both are matched against each candidate file's
+    /// (`*`, `?`, `**`, character classes, etc.), where `*` also matches `/` and a trailing `/`
+    /// (e.g., `onnx/`) matches everything below that directory. Backslashes in patterns are
+    /// treated as path separators. Both are matched against each candidate file's
     /// **repository path** — forward-slash-joined and relative to the repo root, e.g.,
-    /// `tokenizer.json` or `weights/model-00001-of-00003.safetensors`.
+    /// `tokenizer.json` or `weights/model-00001-of-00003.safetensors`. An invalid pattern fails
+    /// with [`HFError::InvalidParameter`].
     ///
     /// # Parameters
     ///

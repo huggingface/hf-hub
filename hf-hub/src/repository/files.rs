@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use futures::stream::Stream;
+use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 
 #[allow(unused_imports)] // used by intra-doc links
@@ -441,14 +442,23 @@ pub(crate) fn extract_xet_hash(response: &reqwest::Response) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-/// Check if a path matches any of the given glob patterns using the `globset` crate.
-pub(super) fn matches_any_glob(patterns: &[String], path: &str) -> bool {
-    patterns.iter().any(|p| {
-        globset::Glob::new(p)
-            .ok()
-            .map(|g| g.compile_matcher().is_match(path))
-            .unwrap_or(false)
-    })
+/// Compile snapshot `allow_patterns` / `ignore_patterns` with the same rules as
+/// `upload_folder` and `huggingface_hub.filter_repo_objects`: backslashes are path
+/// separators and a trailing `/` matches everything below that directory.
+pub(super) fn compile_repo_glob_patterns(patterns: &[String]) -> HFResult<GlobSet> {
+    let mut builder = GlobSetBuilder::new();
+    for pattern in patterns {
+        let mut normalized = pattern.replace('\\', "/");
+        if normalized.ends_with('/') {
+            normalized.push('*');
+        }
+        let glob = Glob::new(&normalized)
+            .map_err(|e| HFError::InvalidParameter(format!("invalid glob pattern {pattern:?}: {e}")))?;
+        builder.add(glob);
+    }
+    builder
+        .build()
+        .map_err(|e| HFError::InvalidParameter(format!("invalid glob patterns: {e}")))
 }
 
 #[cfg(test)]
@@ -700,5 +710,19 @@ mod tests {
         let json = r#"{"filename":"f","etag":"e","commit_hash":"c","xet_hash":null,"file_size":0}"#;
         let info: FileMetadataInfo = serde_json::from_str(json).unwrap();
         assert!(info.location.is_none());
+    }
+
+    #[test]
+    fn compile_repo_glob_patterns_rejects_invalid_pattern() {
+        let err = super::compile_repo_glob_patterns(&["[".to_string()]).unwrap_err();
+        assert!(matches!(err, HFError::InvalidParameter(message) if message.contains("\"[\"")));
+    }
+
+    #[test]
+    fn compile_repo_glob_patterns_trailing_slash_and_backslash() {
+        let allow = super::compile_repo_glob_patterns(&["onnx/".to_string(), r"docs\*.md".to_string()]).unwrap();
+        assert!(allow.is_match("onnx/model.bin"));
+        assert!(allow.is_match("docs/readme.md"));
+        assert!(!allow.is_match("config.json"));
     }
 }
